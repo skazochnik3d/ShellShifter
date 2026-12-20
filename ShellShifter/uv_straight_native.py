@@ -89,6 +89,10 @@ def set_wireframe(enabled):
         # Display preferences are not a UV edit; retain the artist's Undo/Redo.
         with _no_undo():
             cmds.displayPref(wireframeOnShadedActive=target)
+    import uv_straight_live_draw_state as live_state
+    import maya.api.OpenMayaUI as omui
+    live_state.VIEWPORT_WIREFRAME = target != 'none'  # Edges over the texel/group color layer.
+    omui.M3dView.scheduleRefreshAllViews()
     _notify_display()
 
 
@@ -409,6 +413,38 @@ def set_distortion(enabled, color_range=None):
     _notify_display()
 
 
+def _distortion_targets():
+    from uv_straight_qt_native import selected_mesh_shapes
+    shapes = selected_mesh_shapes()
+    if not shapes:
+        raise ValueError('Select polygon meshes or their components.')
+    return shapes
+
+
+def apply_distortion():
+    """Keep distortion on the selected meshes after they are deselected."""
+    from uv_straight_qt_native import DISTORTION_ATTR
+    shapes = _distortion_targets()
+    with _no_undo():
+        for shape in shapes:
+            if not cmds.attributeQuery(DISTORTION_ATTR, node=shape, exists=True):
+                cmds.addAttr(shape, longName=DISTORTION_ATTR, attributeType='bool',
+                             defaultValue=True, hidden=True)
+    set_distortion(True)
+
+
+def remove_distortion():
+    from uv_straight_qt_native import DISTORTION_ATTR
+    shapes = _distortion_targets()
+    with _no_undo():
+        for shape in shapes:
+            if cmds.attributeQuery(DISTORTION_ATTR, node=shape, exists=True):
+                cmds.deleteAttr(shape + '.' + DISTORTION_ATTR)
+    if _manager is not None:
+        _manager.changes.invalidate()
+        _manager.refresh()
+
+
 def set_pins(enabled):
     if _manager is None:
         if not enabled:
@@ -449,6 +485,16 @@ def clear_group_colors():
         _manager.clear_viewport_override('uv_groups')
         _manager.changes.invalidate()
         _manager.refresh()
+
+
+def set_group_tiles(tiles,handler=None):
+    """Texel Group squares; `handler` receives (overlay, mouse event) from the UV Editor."""
+    if _manager is None:
+        if not tiles:return
+        enable(open_uv_editor=False,pins_enabled=False)
+    _manager.group_tiles_input=handler
+    if _manager.group_tiles!=tiles:
+        _manager.group_tiles=tiles;_manager.refresh()
 
 
 def set_check_overlay(uv_payload, world_segments, owner):

@@ -1,6 +1,7 @@
 """Compact material picker, cooperative scene reads and quick UV selection."""
 from collections import OrderedDict
 from pathlib import Path
+import re
 import sys
 import time
 from PySide2 import QtCore, QtGui, QtWidgets
@@ -57,8 +58,93 @@ def _material_sphere(material, texture=None):
     return QtGui.QIcon(pixmap)
 
 
+def two_lines(text, metrics, width):
+    """Wrap a material name at "_" into two lines; a long tail keeps its end ("Glass_" / "…shield_tinted")."""
+    if metrics.horizontalAdvance(text) <= width:
+        return [text]
+    first = ''
+    for part in re.split('(?<=_)', text):
+        if metrics.horizontalAdvance(first + part) > width:
+            break
+        first += part
+    if not first:
+        first = text
+        while len(first) > 1 and metrics.horizontalAdvance(first) > width:
+            first = first[:-1]
+    return [first, metrics.elidedText(text[len(first):], QtCore.Qt.ElideLeft, width)]
+
+
+class SphereNameDelegate(QtWidgets.QStyledItemDelegate):
+    """Sphere on top, the name in up to two lines under it."""
+    def sizeHint(self, option, index):
+        grid = option.widget.gridSize() if option.widget is not None else QtCore.QSize(72, 72)
+        return QtCore.QSize(max(1, grid.width() - 2), max(1, grid.height() - 2))
+
+    def paint(self, painter, option, index):
+        view = QtWidgets.QStyleOptionViewItem(option)
+        self.initStyleOption(view, index)
+        # Copy: PySide hands out the option's own icon, which the next line clears.
+        text, sphere = view.text, QtGui.QIcon(view.icon)
+        view.text, view.icon = '', QtGui.QIcon()
+        widget = view.widget
+        style = widget.style() if widget is not None else QtWidgets.QApplication.style()
+        style.drawControl(QtWidgets.QStyle.CE_ItemViewItem, view, painter, widget)
+        rect = view.rect
+        size = widget.iconSize() if widget is not None else QtCore.QSize(36, 36)
+        top = rect.top() + 4
+        sphere.paint(painter, QtCore.QRect(rect.center().x() - size.width() // 2 + 1, top, size.width(), size.height()))
+        painter.save()
+        font = QtGui.QFont(view.font)
+        font.setPixelSize(12)
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor('#eeeeee' if view.state & QtWidgets.QStyle.State_Selected else '#dedede'))
+        metrics = QtGui.QFontMetrics(font)
+        step = metrics.ascent() + metrics.descent()
+        line = QtCore.QRect(rect.left() + 4, top + size.height() + 2, rect.width() - 8, step)
+        for part in two_lines(text, metrics, line.width()):
+            painter.drawText(line, QtCore.Qt.AlignHCenter | QtCore.Qt.AlignTop, part)
+            line.translate(0, step)
+        painter.restore()
+
+
+class SphereNameLine(QtWidgets.QFrame):
+    """Full name of the sphere under the pointer, or of the selected one."""
+    HINT = 'Point at a sphere to see its full name'
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName('materialSphereName')
+        self.setFixedHeight(22)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        self.text, self.sphere = '', QtGui.QIcon()
+
+    def show_item(self, item):
+        self.text = item.text() if item is not None else ''
+        self.sphere = item.icon() if item is not None else QtGui.QIcon()
+        self.setAccessibleName(self.text or self.HINT)
+        self.setToolTip(self.text)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(QtGui.QColor('#1d1d1d'))
+        painter.drawRoundedRect(QtCore.QRectF(self.rect()), 6, 6)
+        left = 7
+        if self.text:
+            self.sphere.paint(painter, QtCore.QRect(left, (self.height() - 12) // 2, 12, 12))
+            left += 18
+        painter.setPen(QtGui.QColor('#dedede' if self.text else '#8f8f8f'))
+        bounds = QtCore.QRect(left, 0, self.width() - left - 7, self.height())
+        text = painter.fontMetrics().elidedText(self.text or self.HINT, QtCore.Qt.ElideMiddle, bounds.width())
+        painter.drawText(bounds, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
+        painter.end()
+
+
 class MaterialSphereGrid(QtWidgets.QListWidget):
-    CELL_HEIGHT = 78
+    CELL_HEIGHT = 74
+    CELL_MIN_WIDTH = 66
 
     def __init__(self):
         super().__init__()
@@ -69,24 +155,62 @@ class MaterialSphereGrid(QtWidgets.QListWidget):
         self.setFlow(QtWidgets.QListView.LeftToRight)
         self.setWrapping(True)
         self.setResizeMode(QtWidgets.QListView.Adjust)
-        self.setIconSize(QtCore.QSize(48, 48))
+        self.setIconSize(QtCore.QSize(36, 36))
         self.setUniformItemSizes(True)
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.setStyleSheet(
-            'QListWidget {background:#292929;color:#eee;border:1px solid #515151;border-radius:6px;}'
-            'QListWidget::item {padding:4px 2px;border-radius:5px;}'
-            'QListWidget::item:hover {background:#474747;}'
-            'QListWidget::item:selected {background:#cfe1dc;color:#17292b;}')
+            'QListWidget {background:transparent;color:#eee;border:0;outline:0;}'
+            'QListWidget::item {padding:3px 2px;border-radius:7px;background:#292929;}'
+            'QListWidget::item:hover {background:#363636;}'
+            'QListWidget::item:selected {background:#304057;color:#eeeeee;border:1px solid #4a74a8;}')
+        self.setItemDelegate(SphereNameDelegate(self))
+        self.name_line = SphereNameLine()
+        self.setMouseTracking(True)
+        self.itemEntered.connect(self.name_line.show_item)
+        self.currentItemChanged.connect(lambda *unused: self.show_current())
+
+    def show_current(self):
+        if not self.viewport().underMouse():
+            self.name_line.show_item(self.currentItem())
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.name_line.show_item(self.currentItem())
+
+    def setVisible(self, visible):
+        super().setVisible(visible)
+        self.name_line.setVisible(visible)
+
+    def content_width(self):
+        # The viewport lags behind a scroll bar policy change, so count the bar directly.
+        width = self.width() - 2 * self.frameWidth()
+        if self.verticalScrollBarPolicy() == QtCore.Qt.ScrollBarAlwaysOn:
+            width -= self.verticalScrollBar().sizeHint().width()
+        return width
+
+    def columns(self):
+        # As many spheres per row as the panel width holds: three in the popup, more in a wide dock.
+        return max(1, self.content_width() // self.CELL_MIN_WIDTH)
+
+    def fit_grid(self):
+        # Qt wraps a row that exactly fills the viewport, so leave one spare pixel.
+        self.setGridSize(QtCore.QSize(max(1, (self.content_width() - 1) // self.columns()), self.CELL_HEIGHT))
 
     def resizeEvent(self, event):
-        self.setGridSize(QtCore.QSize(max(1, self.viewport().width() // 3), self.CELL_HEIGHT))
+        columns = self.columns()
+        self.fit_grid()
         super().resizeEvent(event)
+        if columns != getattr(self, 'fitted_columns', None):
+            self.fit_rows()
 
     def fit_rows(self):
-        rows = (self.count() + 2) // 3
+        # v2: two rows of spheres, the rest scrolls quietly so the sheet below stays put.
+        columns = self.fitted_columns = self.columns()
+        rows = (sum(not self.item(index).isHidden() for index in range(self.count())) + columns - 1) // columns
         self.setVerticalScrollBarPolicy(
-            QtCore.Qt.ScrollBarAlwaysOn if rows > 3 else QtCore.Qt.ScrollBarAlwaysOff)
-        self.setFixedHeight(max(1, min(3, rows)) * self.CELL_HEIGHT + 2)
+            QtCore.Qt.ScrollBarAlwaysOn if rows > 2 else QtCore.Qt.ScrollBarAlwaysOff)
+        self.setFixedHeight(max(1, min(2, rows)) * self.CELL_HEIGHT + 2)
+        self.fit_grid()
 
 
 class MaterialController(QtCore.QObject):
@@ -111,39 +235,39 @@ class MaterialController(QtCore.QObject):
             'QScrollBar::handle:vertical { background: #666666; border-radius: 4px; min-height: 24px; }'
             'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }'
             'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }')
-        body = QtWidgets.QVBoxLayout(self.view)
+        from uv_straight_preview import (
+            DISPLAY_STYLE, DISPLAY_MENU_STYLE, DisplayButtonFeedback, PaletteRows, palette_card,
+        )
+        body = PaletteRows(self.view)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(6)
         section = window.sections['materials']
-        outer = section.layout()
-        header_row = outer.takeAt(0).layout()
-        header_row.setParent(None)
-        outer.removeWidget(section.body)
-        card = QtWidgets.QFrame(section)
-        card.setObjectName('materialsCard')
-        section.setStyleSheet(
-            'QFrame#section_materials { background: transparent; border: 0; }'
-            'QFrame#materialsCard { background: #363636; border: 0; border-radius: 12px; }')
-        font = QtGui.QFont('Segoe UI')
-        font.setPixelSize(12)
-        section.setFont(font)
-        card_layout = QtWidgets.QVBoxLayout(card)
-        card_layout.setContentsMargins(0, 8, 0, 0)
-        card_layout.setSpacing(0)
-        card_layout.addLayout(header_row)
-        card_layout.addWidget(section.body)
-        outer.setSpacing(5)
-        outer.addWidget(card)
-        layout.setContentsMargins(8, 3, 8, 8)
-        header_row.setContentsMargins(8, 0, 8, 0)
-        header_row.setSpacing(0)
-        section.header.setFixedHeight(24)
-        section.header.setStyleSheet('QToolButton#categoryHeader { text-align: center; padding: 0; color: #f0f0f0; }')
-        section.pin.setIconSize(QtCore.QSize(14, 14))
-        def set_pin_icon(pinned):
-            section.pin.setIcon(icon('material_pinned' if pinned else 'material_pin'))
-        set_pin_icon(section.pin.isChecked())
-        section.pin.toggled.connect(set_pin_icon)
+        section.setStyleSheet(DISPLAY_STYLE + DISPLAY_MENU_STYLE)
+        header_row = section.layout().itemAt(0).layout()
+        section.header.centering_space = 48
+        section.content.setSpacing(8)
+        library, library_layout = palette_card(self.view, 'materialsLibrary')
+        body.addWidget(library)
+        toolbar = QtWidgets.QHBoxLayout()
+        toolbar.setSpacing(4)
+        library_layout.addLayout(toolbar)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setObjectName('materialSearch')
+        self.search.setAccessibleName('Find material')
+        self.search.setPlaceholderText('Find material…')
+        self.search.setMinimumWidth(0)
+        self.search.setFixedHeight(25)
+        self.search.setClearButtonEnabled(True)
+        lens = QtGui.QPixmap(28, 28)
+        lens.fill(QtCore.Qt.transparent)
+        painter = QtGui.QPainter(lens)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtGui.QPen(QtGui.QColor('#8b8b8b'), 2.4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        painter.drawEllipse(QtCore.QRectF(6, 6, 11, 11))
+        painter.drawLine(QtCore.QPointF(16, 16), QtCore.QPointF(22, 22))
+        painter.end()
+        self.search.addAction(QtGui.QIcon(lens), QtWidgets.QLineEdit.LeadingPosition)
+        self.search.textChanged.connect(self.filter_materials)
         self.refresh_button = QtWidgets.QToolButton()
         self.refresh_button.setObjectName('materialRefresh')
         self.refresh_button.setIcon(icon('material_refresh'))
@@ -153,59 +277,58 @@ class MaterialController(QtCore.QObject):
         self.refresh_button.setAccessibleName('Refresh assigned materials')
         self.refresh_button.clicked.connect(self.refresh)
         header_row.insertWidget(header_row.indexOf(section.pin), self.refresh_button)
+        DisplayButtonFeedback(self.refresh_button)
         self.refresh_button.setStyleSheet('QToolButton { padding: 0; border-radius: 5px; } '
                                          'QToolButton:hover { background: #525252; }')
         self.sphere_mode = (cmds.optionVar(query=_VIEW_OPTION) == 'spheres'
                             if cmds.optionVar(exists=_VIEW_OPTION) else False)
-        self.mode_buttons = QtWidgets.QButtonGroup(self)
-        self.mode_buttons.setExclusive(True)
-        for label, sphere_mode in (('List', False), ('Spheres', True)):
-            control = QtWidgets.QToolButton()
-            control.setText(label)
-            control.setCheckable(True)
+        from uv_straight_material_texture_ui import segment
+        frame, controls = segment(toolbar, ('List', 'Spheres'))
+        self.mode_buttons = controls[0].group()
+        for control, sphere_mode in zip(controls, (False, True)):
             control.setChecked(sphere_mode == self.sphere_mode)
-            control.setToolTip('Show material spheres' if sphere_mode else 'Show the material dropdown')
-            control.setStyleSheet(
-                'QToolButton {padding:3px 5px;border-radius:4px;color:#eee;background:#444;}'
-                'QToolButton:checked {color:#17292b;background:#cfe1dc;}')
+            control.setToolTip('Show material spheres' if sphere_mode else 'Show material names')
             control.clicked.connect(lambda checked=False, spheres=sphere_mode: self.set_material_view(spheres))
-            self.mode_buttons.addButton(control, int(sphere_mode))
-            header_row.insertWidget(header_row.indexOf(self.refresh_button), control)
-        self.list = QtWidgets.QComboBox()
+            self.mode_buttons.setId(control, int(sphere_mode))
+            DisplayButtonFeedback(control)
+        toolbar.addWidget(self.search, 1)
+        # Keep the existing selection model for the controller and its callers.
+        self.list = QtWidgets.QComboBox(self.view)
         self.list.setObjectName('materialPicker')
-        self.list.setMinimumWidth(0)
-        self.list.setFixedHeight(29)
-        self.list.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.list.setMinimumContentsLength(1)
-        self.list.setMaxVisibleItems(16)
-        self.list.setPlaceholderText('Select material…')
         self.list.setAccessibleName('Assigned materials')
-        self.list.setToolTip("Choose a material to select its UVs and view its textures.")
-        self.list.setStyleSheet(
-            'QComboBox {background:#292929;color:#f0f0f0;border:1px solid #5b5b5b;'
-            'border-radius:5px;padding:0 8px;min-height:27px;max-height:27px;}'
-            'QComboBox::drop-down {border:0;width:24px;}'
-            'QComboBox QAbstractItemView {background:#292929;color:#eeeeee;'
-            'border:1px solid #666666;selection-background-color:#cfe1dc;selection-color:#17292b;}')
-        self.drop_viewport = self.list
+        self.list.hide()
         self.list.activated.connect(self.queue_selection)
-        body.addWidget(self.list)
+        self.names = QtWidgets.QListWidget()
+        self.names.setObjectName('materialNameList')
+        self.names.setAccessibleName('Assigned materials')
+        self.names.setIconSize(QtCore.QSize(17, 17))
+        self.names.setUniformItemSizes(True)
+        self.names.setSpacing(2)
+        self.names.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.names.setStyleSheet(
+            'QListWidget {background:transparent;color:#eee;border:0;outline:0;}'
+            'QListWidget::item {background:#292929;border:1px solid transparent;border-radius:5px;'
+            'padding:2px 5px;min-height:17px;}'
+            'QListWidget::item:hover {background:#333333;}'
+            'QListWidget::item:selected {background:#304057;color:#edf3fb;border-color:#4a74a8;}')
+        self.names.itemClicked.connect(self.select_material_item)
+        self.names.itemActivated.connect(self.select_material_item)
+        library_layout.addWidget(self.names)
         self.spheres = MaterialSphereGrid()
         self.spheres.itemClicked.connect(self.select_sphere)
         self.spheres.itemActivated.connect(self.select_sphere)
         self.spheres.hide()
-        self.list.setVisible(not self.sphere_mode)
-        body.addWidget(self.spheres)
-        sphere_viewport = self.spheres.viewport()
-        sphere_viewport.setAcceptDrops(True)
-        sphere_viewport.installEventFilter(self)
-        self.empty = QtWidgets.QLabel('No materials with UVs found.')
+        library_layout.addWidget(self.spheres)
+        library_layout.addWidget(self.spheres.name_line)
+        self.names.setVisible(not self.sphere_mode)
+        import uv_straight_language as language
+        self.empty = language.MessageLabel('No materials with UVs found.')
         self.empty.setWordWrap(True)
         self.empty.setAlignment(QtCore.Qt.AlignCenter)
         self.empty.setMinimumHeight(40)
         self.empty.hide()
-        body.addWidget(self.empty)
-        self.status = QtWidgets.QLabel('Open this section to read assigned materials.')
+        library_layout.addWidget(self.empty)
+        self.status = language.MessageLabel('Open this section to read assigned materials.')
         self.status.setWordWrap(True)
         self.status.setStyleSheet('color: #aaaaaa;')
         body.addWidget(self.status)
@@ -225,7 +348,7 @@ class MaterialController(QtCore.QObject):
         self.resize_timer.setInterval(16)
         self.resize_timer.timeout.connect(lambda:self.window.adjust_popup_size() if hasattr(self.window,'adjust_popup_size') else None)
         from uv_straight_material_texture_ui import TexturePanel
-        self.textures=TexturePanel(self,body,outer)
+        self.textures=TexturePanel(self,body)
         self.sphere_revision = 0
         self.sphere_jobs = {}
         self.sphere_cache = OrderedDict()
@@ -234,20 +357,28 @@ class MaterialController(QtCore.QObject):
         from uv_straight_texture_reload import start
         if not cmds.about(batch=True):
             start().changed.connect(self.sphere_files_changed)
-        # Catch external files on the material buttons and the empty panel too.
-        self.view.setAcceptDrops(True)
-        self.drop_viewport.setAcceptDrops(True)
-        self.drop_viewport.installEventFilter(self)
+        # Accept drops both in the designated import zone and in either material view.
+        self.drop_surfaces = (self.view, self.names.viewport(), self.spheres.viewport(), self.textures.drop_zone)
+        for surface in self.drop_surfaces:
+            surface.setAcceptDrops(True)
+            surface.installEventFilter(self)
 
     def eventFilter(self, watched, event):
-        if watched in (self.view, self.drop_viewport, self.spheres.viewport()):
-            if event.type() in (QtCore.QEvent.DragEnter,QtCore.QEvent.DragMove,QtCore.QEvent.Drop):
+        if any(watched is surface for surface in getattr(self, 'drop_surfaces', ())):
+            kind = event.type()
+            if kind == QtCore.QEvent.DragLeave:
+                self.textures.set_drop_highlight(False)
+            elif kind in (QtCore.QEvent.DragEnter, QtCore.QEvent.DragMove, QtCore.QEvent.Drop):
                 from uv_straight_texture_import_ui import mime_paths
-                paths=mime_paths(event.mimeData())
+                paths = mime_paths(event.mimeData())
+                self.textures.set_drop_highlight(bool(paths) and kind != QtCore.QEvent.Drop)
                 if paths:
-                    if event.type()==QtCore.QEvent.Drop:self.textures.queue_import(paths)
-                    event.acceptProposedAction();return True
-                event.ignore();return True
+                    if kind == QtCore.QEvent.Drop:
+                        self.textures.queue_import(paths)
+                    event.acceptProposedAction()
+                else:
+                    event.ignore()
+                return True
         if watched is self.view:
             if event.type() == QtCore.QEvent.Show:
                 self.activate()
@@ -389,7 +520,6 @@ class MaterialController(QtCore.QObject):
             except RuntimeError:
                 pass
         self.refresh_material_view()
-        self.empty.setVisible(not records)
         self.status.setText('{} material{}'.format(len(records), '' if len(records) == 1 else 's'))
         self.status.hide()
         if same_items:
@@ -421,20 +551,20 @@ class MaterialController(QtCore.QObject):
 
     def refresh_material_view(self, *unused):
         self.cancel_sphere_previews()
-        self.list.setVisible(bool(self.records) and not self.sphere_mode)
-        self.spheres.setVisible(bool(self.records) and self.sphere_mode)
+        identities = tuple((record.uuid, record.name) for record in self.records)
+        for widget in (self.names, self.spheres):
+            items = tuple(widget.item(index).data(QtCore.Qt.UserRole) for index in range(widget.count()))
+            if items != identities:
+                widget.clear()
+                for record in self.records:
+                    item = QtWidgets.QListWidgetItem(_material_sphere(record.name), record.name)
+                    item.setData(QtCore.Qt.UserRole, (record.uuid, record.name))
+                    item.setToolTip(record.name)
+                    widget.addItem(item)
+        self.sync_sphere_selection()
+        self.filter_materials()
         if not self.sphere_mode:
             return
-        if tuple(self.spheres.item(index).data(QtCore.Qt.UserRole) for index in range(self.spheres.count())) != tuple(
-                (record.uuid, record.name) for record in self.records):
-            self.spheres.clear()
-            for record in self.records:
-                item = QtWidgets.QListWidgetItem(record.name)
-                item.setData(QtCore.Qt.UserRole, (record.uuid, record.name))
-                item.setToolTip(record.name)
-                self.spheres.addItem(item)
-            self.spheres.fit_rows()
-        self.sync_sphere_selection()
         from uv_straight_material_texture_ui import ThumbnailTask
         from uv_straight_material_textures import input_spec, parked_input, preview_path, upstream_file
 
@@ -481,12 +611,37 @@ class MaterialController(QtCore.QObject):
         if image.isNull():
             return
         for index in job[1]:
-            item = self.spheres.item(index)
-            item.setIcon(_material_sphere(self.records[index].name, image))
+            art = _material_sphere(self.records[index].name, image)
+            self.spheres.item(index).setIcon(art)
+            self.names.item(index).setIcon(art)
+
+    def filter_materials(self):
+        query = self.search.text().strip().casefold()
+        count = 0
+        for index, record in enumerate(self.records):
+            visible = query in record.name.casefold()
+            count += int(visible)
+            for widget in (self.names, self.spheres):
+                item = widget.item(index)
+                if item is not None:
+                    item.setHidden(not visible)
+        row_height = next((self.names.sizeHintForRow(index) for index in range(self.names.count())
+                           if not self.names.item(index).isHidden()), 24)
+        self.names.setFixedHeight(min(5, max(1, count)) * (max(20, row_height) + 2 * self.names.spacing()) + 4)
+        self.spheres.fit_rows()
+        self.names.setVisible(bool(count) and not self.sphere_mode)
+        self.spheres.setVisible(bool(count) and self.sphere_mode)
+        self.empty.setText('No matching materials.' if query and self.records else 'No materials with UVs found.')
+        self.empty.setVisible(not count)
+        self.adjust_size()
 
     def sync_sphere_selection(self):
-        if self.sphere_mode:
-            self.spheres.setCurrentRow(self.list.currentIndex())
+        self.names.setCurrentRow(self.list.currentIndex())
+        self.spheres.setCurrentRow(self.list.currentIndex())
+
+    def select_material_item(self, item):
+        self.list.setCurrentIndex(self.names.row(item))
+        self.queue_selection()
 
     def select_sphere(self, item):
         self.list.setCurrentIndex(self.spheres.row(item))

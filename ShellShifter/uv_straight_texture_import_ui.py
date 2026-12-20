@@ -63,6 +63,16 @@ class ImportComboBox(QtWidgets.QComboBox):
     def __init__(self, scroll_view=None):
         super().__init__()
         self.scroll_view = scroll_view
+        self.reveal_popup = None
+
+    def showPopup(self):
+        super().showPopup()
+        popup = self.view().window()
+        if popup is not self.window() and popup.isVisible():
+            from uv_straight_preview import DisplayMenuReveal
+            if self.reveal_popup is None or self.reveal_popup.popup is not popup:
+                self.reveal_popup = DisplayMenuReveal(popup)
+            self.reveal_popup.play(self)
 
     def wheelEvent(self, event):
         if self.scroll_view is not None:
@@ -84,30 +94,36 @@ class ImportComboBox(QtWidgets.QComboBox):
 
 
 class TextureImportDialog(QtWidgets.QDialog):
-    def __init__(self, controller, paths, parent=None):
+    def __init__(self, controller, paths, parent=None, *, embedded=False):
         super().__init__(parent)
         self.controller = controller
+        self.embedded = embedded
         self.setAcceptDrops(True)
-        self.setWindowFlag(QtCore.Qt.FramelessWindowHint,True)
-        self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+        if embedded:
+            self.setWindowFlags(QtCore.Qt.Widget)
+            self.setMinimumWidth(0)
+            self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        else:
+            self.setWindowFlag(QtCore.Qt.FramelessWindowHint,True)
+            self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
         self.setWindowTitle('ShellShifter · Assign Textures')
         self.setStyleSheet(
             'QDialog {background:transparent;color:#eeeeee;}'
-            'QFrame#assignTextureSurface {background:#363636;border:1px solid #666666;border-radius:14px;}'
+            'QFrame#assignTextureSurface {background:#242424;border:1px solid #393939;border-radius:9px;}'
             'QLabel,QCheckBox {color:#dedede;background:transparent;}'
-            'QTableWidget {background:#363636;alternate-background-color:#3b3b3b;color:#eeeeee;border:0;}'
+            'QTableWidget {background:#242424;alternate-background-color:#2b2b2b;color:#eeeeee;border:0;}'
             'QHeaderView::section {background:#424242;color:#cccccc;border:0;padding:4px 6px;}'
             'QComboBox {background:#484848;color:#eeeeee;border:1px solid #606060;'
             'border-radius:4px;padding:2px 4px;}'
             'QComboBox QAbstractItemView {background:#383838;color:#eeeeee;selection-background-color:#59636b;}'
             'QPushButton {background:#505050;color:#eeeeee;border:0;border-radius:8px;padding:7px 14px;}'
             'QPushButton:hover {background:#626262;} QPushButton:disabled {color:#888888;}'
-            'QPushButton#assignTextures {background:#426957;}')
+            'QPushButton#assignTextures {background:#344d6b;border:1px solid #577aa6;}')
         outer=QtWidgets.QVBoxLayout(self);outer.setContentsMargins(0,0,0,0)
         surface=QtWidgets.QFrame();surface.setObjectName('assignTextureSurface');outer.addWidget(surface)
         self.surface=surface
         layout=QtWidgets.QVBoxLayout(surface);layout.setContentsMargins(0,0,0,14);layout.setSpacing(0)
-        self.drag_header=DialogDragHeader(self)
+        self.drag_header=QtWidgets.QWidget(self) if embedded else DialogDragHeader(self)
         header_layout=QtWidgets.QVBoxLayout(self.drag_header)
         header_layout.setContentsMargins(14,14,14,8);header_layout.setSpacing(8)
         layout.addWidget(self.drag_header)
@@ -117,7 +133,8 @@ class TextureImportDialog(QtWidgets.QDialog):
         self.drag_title=QtWidgets.QLabel('Assign Textures')
         self.drag_title.setObjectName('assignTexturesDragTitle')
         self.drag_title.setMinimumHeight(24)
-        self.drag_title.setToolTip('Drag to move the window')
+        if not embedded:
+            self.drag_title.setToolTip('Drag to move the window')
         title_row.addWidget(self.drag_title)
         self.target_label=QtWidgets.QLabel()
         self.target_label.setStyleSheet('color:#bdbdbd;')
@@ -127,7 +144,10 @@ class TextureImportDialog(QtWidgets.QDialog):
         close=QtWidgets.QToolButton();close.setText('×');close.setFixedSize(24,24);close.setToolTip('Close')
         close.setStyleSheet('QToolButton {color:#dddddd;background:transparent;border:0;font-size:18px;}')
         close.clicked.connect(self.reject);title_row.addWidget(close);header_layout.addLayout(title_row)
-        header_layout.addWidget(QtWidgets.QLabel('AO routing:'))
+        from uv_straight_preview import DisplayButtonFeedback
+        DisplayButtonFeedback(close)
+        from uv_straight_language import MessageLabel
+        header_layout.addWidget(MessageLabel('AO routing:'))
         materials = [dict(name=record.name, uuid=record.uuid) for record in controller.records]
         if not materials:
             raise ValueError('No assigned materials with UVs were found. Refresh Materials.')
@@ -164,6 +184,9 @@ class TextureImportDialog(QtWidgets.QDialog):
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.setFixedHeight(0)
+        if embedded:
+            self.table.setMinimumWidth(0)
+            self.table.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Fixed)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -173,7 +196,8 @@ class TextureImportDialog(QtWidgets.QDialog):
         header.setDefaultAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
         header.setSectionResizeMode(QtWidgets.QHeaderView.Fixed)
         body.addWidget(self.table, 1)
-        self.summary = QtWidgets.QLabel()
+        from uv_straight_language import MessageLabel
+        self.summary = MessageLabel()
         self.summary.setWordWrap(True)
         body.addWidget(self.summary)
         buttons = QtWidgets.QHBoxLayout()
@@ -186,13 +210,14 @@ class TextureImportDialog(QtWidgets.QDialog):
         buttons.addWidget(cancel)
         buttons.addWidget(self.assign)
         body.addLayout(buttons)
+        for action in (cancel, self.assign, self.details_button):
+            DisplayButtonFeedback(action)
         self.size_timer=QtCore.QTimer(self);self.size_timer.setSingleShot(True);self.size_timer.setInterval(16)
         self.size_timer.timeout.connect(self.resize_for_content)
         self.table.itemChanged.connect(lambda item: self.update_rows() if item.column() == 0 else None)
         self.ao_route.currentIndexChanged.connect(self.rebuild_rows)
         self.rebuild_rows()
-        if any(entry.get('packed') for entry in self.original_plan):
-            self.details_button.setChecked(True)
+        self.details_button.setChecked(True)
         from uv_straight_language import apply
         apply(self)
         self.resize_for_content()
@@ -251,7 +276,7 @@ class TextureImportDialog(QtWidgets.QDialog):
         if not isValid(self):return
         self.ensurePolished()
         available = self.screen().availableGeometry()
-        max_width = available.width() - 24
+        max_width = (max(220, self.parentWidget().width()) if self.embedded else available.width() - 24)
         padding = 28 + 2 * self.surface.frameWidth()
         # Include the AO selector, which is also visible in the collapsed dialog.
         width = self.ao_route.sizeHint().width() + padding
@@ -291,12 +316,15 @@ class TextureImportDialog(QtWidgets.QDialog):
         self.layout().activate()
         width = min(max_width, max(width, self.minimumSizeHint().width()))
         height = self.layout().totalHeightForWidth(width)
-        before = self.size()
-        self.resize(width, height if height >= 0 else self.sizeHint().height())
-        if self.isVisible() and (self.width() > before.width() or self.height() > before.height()):
-            x = min(self.x(), available.x() + available.width() - self.width())
-            y = min(self.y(), available.y() + available.height() - self.height())
-            self.move(max(available.x(), x), max(available.y(), y))
+        if self.embedded:
+            self.controller.adjust_size()
+        else:
+            before = self.size()
+            self.resize(width, height if height >= 0 else self.sizeHint().height())
+            if self.isVisible() and (self.width() > before.width() or self.height() > before.height()):
+                x = min(self.x(), available.x() + available.width() - self.width())
+                y = min(self.y(), available.y() + available.height() - self.height())
+                self.move(max(available.x(), x), max(available.y(), y))
         meta = self.target_name
         if self.details_button.isChecked() and self.file_prefix:
             meta = '{} · {}'.format(self.file_prefix, meta)
@@ -335,7 +363,8 @@ class TextureImportDialog(QtWidgets.QDialog):
             self.table.setItem(index, 0, file)
             material = ImportComboBox(viewport)
             material.setMinimumWidth(0)
-            material.addItem('— choose set —', None)
+            import uv_straight_language as language
+            material.addItem(language.message('— choose set —'), None)
             for record in self.materials:
                 material.addItem(record['name'], record['uuid'])
             material.setCurrentIndex(max(0, material.findData(entry['material'])))
@@ -431,8 +460,9 @@ class TextureImportDialog(QtWidgets.QDialog):
                                          signature=row['signature'],channel=row['channel'].currentData()))
             else:
                 state, color = 'Skip', '#a0a0a0'
-            row['state'].setText('Duplicate' if state == 'Duplicate: keep one' else state)
-            row['state'].setToolTip(state)
+            import uv_straight_language as language
+            row['state'].setText(language.message('Duplicate' if state == 'Duplicate: keep one' else state))
+            row['state'].setToolTip(language.message(state))
             row['state'].setForeground(QtGui.QColor(color))
         count = len(self.entries)
         self.assign.setText('Assign {}'.format(count))

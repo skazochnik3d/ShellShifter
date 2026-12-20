@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from functools import partial
 import math
 import statistics
+import traceback
 import uuid
 import json
 import hashlib
@@ -13,7 +14,7 @@ import maya.api.OpenMaya as om
 
 WINDOW = 'uvStraightQtWindowWorkspaceControl'
 PRODUCT_NAME = 'ShellShifter'
-VERSION = '1.4.264'
+VERSION = '1.4.266'
 MARK_ATTR = 'uvStraightConstraints'
 _preview = None
 _window = None
@@ -334,12 +335,31 @@ def _border_pairs(mesh, shells):
     return {pair for pair, count in counts.items() if count == 1}
 
 
-def _auto_plan(mesh, pairs, max_deviation, axes=None, whole_shell_solve=False):
+def _auto_plan(mesh, pairs, max_deviation, axes=None, whole_shell_solve=False, anchors=None):
     if not pairs:
         raise ValueError('No UV contour edges found for Auto H/V.')
     groups = _auto_groups(mesh, pairs, max_deviation)
     if axes is not None:
         groups=[group for group in groups if group['axis'] in axes]
+    if anchors:
+        local_groups = []
+        for group in groups:
+            path = group['ids']
+            dim = _axis(group['axis'])
+            directions = [mesh.points[b][dim] - mesh.points[a][dim]
+                          for a, b in zip(path, path[1:])]
+            start = 0
+            # Axis labels ignore direction. Split a run where the contour
+            # doubles back, even if both edges still qualify as horizontal or vertical.
+            for end in range(1, len(path)):
+                if end == len(directions) or directions[end - 1] * directions[end] < 0:
+                    part = path[start:end + 1]
+                    if anchors.intersection(part):
+                        local_groups.append(dict(group, ids=part))
+                    start = end
+        groups = local_groups
+        pairs = {tuple(sorted((a, b))) for group in groups
+                 for a, b in zip(group['ids'], group['ids'][1:])}
     if whole_shell_solve:
         for group in groups:group['solve_scope']='shell'
     candidate_edges = {tuple(sorted(pair)) for pair in pairs}
@@ -347,6 +367,11 @@ def _auto_plan(mesh, pairs, max_deviation, axes=None, whole_shell_solve=False):
     for group in _marks(mesh):
         if axes is not None and group['axis'] not in axes:
             old.append(group);continue
+        # A narrower angle can drop an entire run, leaving no replacement
+        # edge to overlap it. Retire only wheel guides at the active anchors.
+        if (whole_shell_solve and anchors and group.get('solve_scope') == 'shell'
+                and not anchors.isdisjoint(group['ids'])):
+            continue
         edges = {tuple(sorted(pair)) for pair in _marked_pairs(mesh, group)}
         if not edges & candidate_edges:
             old.append(group)
@@ -399,7 +424,10 @@ def auto_mark(max_deviation=15.0, whole_shells=False, whole_shell_solve=False):
                 pairs.update(contour)
         if not pairs:
             continue
-        plans.append((mesh, _auto_plan(mesh, pairs, max_deviation, axes=axes,whole_shell_solve=whole_shell_solve)))
+        point_selection = all('.map[' in item or '.vtx[' in item for item in selection)
+        anchors = mesh.selected.intersection(i for edge in pairs for i in edge) if point_selection else None
+        plans.append((mesh, _auto_plan(mesh, pairs, max_deviation, axes=axes,
+                                       whole_shell_solve=whole_shell_solve, anchors=anchors)))
     with _undo('ShellShifter Auto H/V'):
         for mesh, plan in plans:
             _apply_auto_plan(mesh, plan)
@@ -1336,6 +1364,69 @@ def unwrap_from_edges(max_deviation=15.0, straighten_quads=False,
     return {'meshes': len(plans), 'oriented_shells': oriented, 'rectangular_shells': rectangular}
 
 
+def _edit_seams(sew):
+    """Cut or sew the selected edges in one Undo. H/V guides follow their UVs."""
+    verb = 'sew' if sew else 'cut'
+    selection = cmds.ls(selection=True, long=True, flatten=True) or []
+    if not any('.e[' in item for item in selection):
+        raise ValueError('Select polygon edges to {}.'.format(verb))
+    plans = []
+    for path in _selected_mesh_paths()[1]:
+        mesh = Mesh(path)
+        # One UV pair on an inner edge is sewn; two or more pairs form a seam.
+        edges = [edge for edge in sorted(_selected_edge_ids(selection, mesh))
+                 if mesh.edge_faces[edge] > 1 and mesh.edge_uvs[edge]
+                 and (len(mesh.edge_uvs[edge]) > 1) == sew]
+        if edges:
+            plans.append((mesh, ['{}.e[{}]'.format(mesh.name, edge) for edge in edges]))
+    if not plans:
+        raise ValueError('Nothing to sew: the selected edges have no UV seam.' if sew else
+                         'Nothing to cut: the selected edges are already UV seams or mesh borders.')
+    from uv_straight_native import uv_edit
+    with uv_edit(), _undo('ShellShifter ' + verb.title()):
+        for mesh, edges in plans:
+            groups = _marks(mesh)
+            # Sew moves the smaller shell; the larger one stays in place.
+            (cmds.polyMapSewMove if sew else cmds.polyMapCut)(edges, constructionHistory=True)
+            if groups:
+                fresh = Mesh(mesh.path)
+                _save_marks(fresh, _follow_marks(mesh, fresh, groups))
+        cmds.select(selection, replace=True)
+
+
+def _follow_marks(before, after, groups):
+    """Rename guide UVs after a seam edit, matching them by polygon corners."""
+    ids, pairs = defaultdict(set), defaultdict(set)
+    for old, new in zip(before.faces, after.faces):
+        for k, i in enumerate(old):
+            ids[i].add(new[k])
+            pairs[tuple(sorted((old[k-1], i)))].add(tuple(sorted((new[k-1], new[k]))))
+    result = []
+    for group in groups:
+        if group.get('mode') == 'edge':
+            edges = {pair for a, b in zip(group['ids'], group['ids'][1:])
+                     for pair in pairs[tuple(sorted((a, b)))]}
+            try:
+                parts = [path for path, _ in _auto_paths(edges)]
+            except ValueError:  # A cut ending inside the guide makes it branch.
+                parts = [list(pair) for pair in sorted(edges)]
+        else:
+            moved = {new for i in group['ids'] for new in ids[i]}
+            parts = [sorted(shell & moved) for shell in after.all_shells()]
+        result.extend(dict(group, ids=part) for part in parts if len(part) > 1)
+    return result
+
+
+def cut_edges():
+    """Cut UVs along the selected edges; UVs stay in place."""
+    _edit_seams(False)
+
+
+def sew_edges():
+    """Sew the selected UV seams and move the smaller shell to the larger one."""
+    _edit_seams(True)
+
+
 def _trim_mark(mesh, group, selected, selected_edges=None):
     """Split a guide at removed segments without bridging across the gap."""
     pairs = _marked_pairs(mesh, group)
@@ -1860,23 +1951,32 @@ def _relaxed_positions(mesh, shell, groups, native_pins, iterations,
             neighbors[a][b] = length
             neighbors[b][a] = length
 
-    start = _guided_start(mesh, shell, groups, aligned, native_pins)
-    seed = (_conformal_guide_start(mesh, shell, groups, aligned, native_pins,
-                                  orientation_reference) if axis is None else None)
-    if seed is not None:
-        start.update(seed)
-    positions = {i: list(start[i]) for i in shell}
-    if frozen is not None:
-        for i in shell:positions[i][frozen]=mesh.points[i][frozen]
-    anchors = {i: tuple(positions[i]) for i in shell}
     triangles = []
     for face in mesh.faces:
         if len(face) >= 3 and set(face) <= shell:
             triangles.extend((face[0], face[j], face[j + 1])
                              for j in range(1, len(face) - 1))
-    orientation = {}
     reference = orientation_reference or mesh.points
     winding = _shell_winding(mesh, shell, reference)
+    start = _guided_start(mesh, shell, groups, aligned, native_pins)
+    seed = (_conformal_guide_start(mesh, shell, groups, aligned, native_pins,
+                                  orientation_reference) if axis is None else None)
+    if seed is not None:
+        start.update(seed)
+    elif groups:
+        # Segments of a jagged guide turn in opposite directions; far from the
+        # guide their transported frames can fold an otherwise valid shell.
+        snapped = {**mesh.points, **aligned, **{i: mesh.points[i] for i in native_pins}}
+        def folded(p):
+            return any(winding*((p[b][0]-p[a][0])*(p[c][1]-p[a][1]) -
+                                (p[b][1]-p[a][1])*(p[c][0]-p[a][0])) <= 0. for a, b, c in triangles)
+        if folded(start) and not folded(snapped):
+            start = snapped
+    positions = {i: list(start[i]) for i in shell}
+    if frozen is not None:
+        for i in shell:positions[i][frozen]=mesh.points[i][frozen]
+    anchors = {i: tuple(positions[i]) for i in shell}
+    orientation = {}
     for triangle in triangles:
         a, b, c = [reference[i] for i in triangle]
         area = (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
@@ -1901,6 +2001,12 @@ def _relaxed_positions(mesh, shell, groups, native_pins, iterations,
 
 
 def _finish_relaxed_positions(mesh,shell,groups,native_pins,result,scale,reference,adaptive,diagnostics):
+    if adaptive and groups:
+        from uv_straight_solver import preserve_orientation
+        seed=preserve_orientation(result,reference,mesh.faces,diagnostics,guided=groups,
+                                  pins=native_pins,axis=getattr(mesh,'relax_axis',None))
+        if seed is not reference:
+            result=seed
     result=_surface_relax(mesh, shell, groups, native_pins, result, scale)
     if adaptive and not groups:
         from uv_straight_solver import preserve_orientation
@@ -2043,8 +2149,13 @@ def _surface_relax(mesh, shell, groups, native_pins, positions, scale, strain_we
         # Interior guides explicitly request redistribution across adjacent rows.
         # Allow more metric change there than for boundary-only straightening.
         limit = .25 if internal_guide else .095
-        if strain(result) > max(limit, strain(positions)*1.05):
-            return _surface_relax(mesh,shell,groups,native_pins,positions,scale,50.)
+        target = max(limit, strain(positions)*1.05)
+        # Use the weakest penalty that reaches the target: on curved surfaces
+        # an excessive one zigzags the border to gain a little edge length.
+        for weight in (5., 10., 20., 50.):
+            if strain(result) <= target:
+                break
+            result = _surface_relax(mesh,shell,groups,native_pins,positions,scale,weight)
     return result
 
 
@@ -2078,6 +2189,55 @@ def _solve_tasks(tasks, iterations, anchor_weight, relax_bridge=False, snapshots
             gpu.release_buffers()
 
 
+def _wheel_corner_guides(mesh, groups):
+    """Keep automatic runs from flattening both sides of a face corner."""
+    wheel = [g for g in groups if g.get('solve_scope') == 'shell' and g['mode'] == 'edge']
+    if not wheel:
+        return groups
+    cuts = {}
+    for axis in ('H', 'V'):
+        edges = {tuple(sorted(pair)) for g in wheel if g['axis'] == axis
+                 for pair in zip(g['ids'], g['ids'][1:])}
+        if len(edges) < 2:
+            continue
+        along = _axis(axis)
+        def slope(edge):
+            a, b = (mesh.points[i] for i in edge)
+            return abs(a[1-along] - b[1-along]) / max(math.dist(a, b), 1e-15)
+        removed = set()
+        for face in mesh.faces:
+            if len(face) not in (3, 4):
+                continue
+            for j, b in enumerate(face):
+                first = tuple(sorted((face[j-1], b)))
+                if first not in edges:
+                    continue
+                second = tuple(sorted((b, face[(j+1) % len(face)])))
+                if second in edges:
+                    x, y = mesh.points[b]
+                    u, v = mesh.points[face[j-1]]
+                    w, z = mesh.points[face[(j+1) % len(face)]]
+                    if (u-x)*(z-y) == (v-y)*(w-x):
+                        continue
+                    # Relax only the more tilted segment during this solve.
+                    # Both guides remain stored, including their shell scope.
+                    edge = max(first, second, key=slope)
+                    removed.add(edge)
+                    edges.remove(edge)
+        if removed:
+            cuts[axis] = removed
+    if not cuts:
+        return groups
+    result = []
+    for group in groups:
+        removed = cuts.get(group['axis'])
+        if removed and group.get('solve_scope') == 'shell' and group['mode'] == 'edge':
+            result.extend(_trim_mark(mesh, group, set(), removed))
+        else:
+            result.append(group)
+    return result
+
+
 def _solve_selected_shells(iterations, anchor_weight, label, relax_bridge=False, axis=None):
     selection, meshes = _selection()
     unique={}
@@ -2093,10 +2253,11 @@ def _solve_selected_shells(iterations, anchor_weight, label, relax_bridge=False,
             for mesh in meshes:
                 _migrate_legacy_marks(mesh)
                 groups = _marks(mesh)
+                solve_groups = _wheel_corner_guides(mesh, groups)
                 shells = mesh.shells()
                 all_pins = mesh.pins(set().union(*shells)) if shells else set()
                 for shell in shells:
-                    relevant = [g for g in groups if set(g['ids']) & shell]
+                    relevant = [g for g in solve_groups if set(g['ids']) & shell]
                     # Shift-wheel guides describe a whole contour. A selected
                     # UV identifies that shell rather than limiting its solve.
                     whole_shell=any(g.get('solve_scope')=='shell' for g in relevant)
@@ -2331,9 +2492,13 @@ def mark_done(enabled=True):
 def _run(function, *unused):
     try:
         function()
-    except (ValueError, RuntimeError) as error:
-        cmds.warning('ShellShifter: {}'.format(error))
-        cmds.confirmDialog(title='ShellShifter', message=str(error), button=['OK'])
+    except Exception as error:
+        if not isinstance(error, (ValueError, RuntimeError)):
+            traceback.print_exc()
+        import uv_straight_language as language
+        message = language.message(str(error) or type(error).__name__)
+        cmds.warning('ShellShifter: {}'.format(message))
+        cmds.confirmDialog(title='ShellShifter', message=message, button=['OK'])
     finally:
         if _preview is not None:
             _preview.refresh()
@@ -2426,7 +2591,7 @@ def reload_tool():
                  # Rebuild the transfer subclass after its OpenCL base class,
                  # and replace its kernels together with the Python interface.
                  'uv_straight_transfer_kernels', 'uv_straight_transfer_gpu',
-                 'uv_straight_pack_cache', 'uv_straight_pack_prepare', 'uv_straight_pack_cpu', 'uv_straight_pack_commit', 'uv_straight_pack', 'uv_straight_pack_progress', 'uv_straight_pack_target', 'uv_straight_pack_ui', 'uv_straight_colors', 'uv_straight_checker',
+                 'uv_straight_pack_cache', 'uv_straight_pack_native', 'uv_straight_pack_prepare', 'uv_straight_pack_cpu', 'uv_straight_pack_commit', 'uv_straight_pack', 'uv_straight_pack_progress', 'uv_straight_pack_target', 'uv_straight_pack_ui', 'uv_straight_colors', 'uv_straight_checker',
                  'uv_straight_raster', 'uv_straight_overlay',
                  'uv_straight_live_preview', 'uv_straight_texel', 'uv_straight_texel_ui', 'uv_straight_uv_seams', 'uv_straight_error_checks',
                  'uv_straight_materials', 'uv_straight_material_groups', 'uv_straight_material_textures', 'uv_straight_texture_reload', 'uv_straight_texture_match', 'uv_straight_texture_import_ui', 'uv_straight_material_texture_ui', 'uv_straight_material_ui',

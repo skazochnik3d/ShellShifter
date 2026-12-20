@@ -32,10 +32,7 @@ class FlowLayout(QtWidgets.QLayout):
     def expandingDirections(self):
         return QtCore.Qt.Orientations()
 
-    def hasHeightForWidth(self):
-        return True
-
-    def heightForWidth(self, width):
+    def wrapped_height(self, width):
         return self.arrange(QtCore.QRect(0, 0, width, 0), True)
 
     def sizeHint(self):
@@ -82,7 +79,10 @@ class KeepSetTags(QtWidgets.QWidget):
             except (ValueError, TypeError):
                 pass
         self.flow = FlowLayout(self)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Minimum)
+        self.fit_timer = QtCore.QTimer(self)
+        self.fit_timer.setSingleShot(True)
+        self.fit_timer.timeout.connect(self.fit_rows)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         _editors.add(self)
         self.rebuild()
 
@@ -96,11 +96,13 @@ class KeepSetTags(QtWidgets.QWidget):
         for index, name in enumerate(self.names):
             chip = QtWidgets.QFrame(self)
             chip.setObjectName('keepUVSetTag')
-            chip.setStyleSheet('QFrame#keepUVSetTag { background: #505050; border-radius: 12px; }')
+            chip_color = '#303846' if index == 0 else '#303030'
+            chip.setStyleSheet('QFrame#keepUVSetTag { background: '+chip_color+'; border:1px solid #445672; border-radius:9px; }')
             row = QtWidgets.QHBoxLayout(chip)
             row.setContentsMargins(10, 2, 4, 2)
             row.setSpacing(3)
             label = QtWidgets.QLabel(name)
+            label.setMinimumWidth(1)
             label.setStyleSheet('color: '+('#9edbff' if index == 0 else '#ededed')+'; background: transparent;')
             row.addWidget(label)
             remove = QtWidgets.QToolButton(chip)
@@ -113,15 +115,36 @@ class KeepSetTags(QtWidgets.QWidget):
             row.addWidget(remove)
             chip.setToolTip(('Target UV set for cleanup. ' if index == 0 else 'Protected UV set. Its UVs stay unchanged. ')+name)
             self.flow.addWidget(chip)
+            chip.show()
         add = QtWidgets.QToolButton(self)
         add.setObjectName('addKeepUVSet')
         add.setText('+')
         add.setFixedSize(28, 26)
         add.setToolTip('Add a UV set to preserve')
-        add.setStyleSheet('QToolButton { color: #9edbff; background: #505050; border: none; border-radius: 12px; font-size: 19px; } QToolButton:hover { background: #636363; }')
+        add.setStyleSheet('QToolButton { color:#9edbff; background:#383838; border:1px solid #494949; border-radius:8px; font-size:17px; } QToolButton:hover { background:#484848; }')
+        from uv_straight_preview import DisplayButtonFeedback
+        DisplayButtonFeedback(add)
+        for index in range(self.flow.count()):
+            chip = self.flow.itemAt(index).widget()
+            remove = chip.findChild(QtWidgets.QToolButton)
+            if remove is not None:
+                DisplayButtonFeedback(remove)
         add.clicked.connect(self.add_dialog)
         self.flow.addWidget(add)
-        self.updateGeometry()
+        add.show()
+        self.fit_timer.start(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.fit_rows()
+
+    def fit_rows(self):
+        # Publish the height for the actual dock or popup width. The outer
+        # scroll area and the wrapping layout then reserve the same rows.
+        height = self.flow.wrapped_height(self.width())
+        if self.minimumHeight() != height:
+            self.setFixedHeight(height)
 
     def set_names(self, names):
         names = keep_names(names) if names else ()

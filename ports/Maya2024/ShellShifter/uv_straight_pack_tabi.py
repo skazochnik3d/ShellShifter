@@ -414,7 +414,7 @@ def seed(boxes,triangles,areas,gap,margin,rotate,static_triangles,monitor,grid,b
     started=time.monotonic();previous=monitor.stage_deadline
     remaining=monitor.deadline-started
     budget=min(2.,max(.05,remaining*.10))
-    monitor.stage_deadline=min(previous or float('inf'),started+budget)
+    limit=min(previous or float('inf'),started+budget)
     accepted=False
     try:
         maximum=min(8,PROXY_BYTES//max(1,len(boxes)*BANDS*16*(4 if rotate else 1)))
@@ -422,6 +422,8 @@ def seed(boxes,triangles,areas,gap,margin,rotate,static_triangles,monitor,grid,b
         low=monitor.best['scale'] if monitor.best else 0.
         high=scale_limit(boxes,monitor.target_size,margin,rotate,areas)
         for refinement in range(2):
+            # The first exact check runs to completion; only the global limit or Stop interrupt it.
+            monitor.stage_deadline=limit if refinement or monitor.best else previous
             monitor.check()
             bottom=low*1.001 if low else high*.20
             if bottom>=high:break
@@ -459,7 +461,7 @@ def seed(boxes,triangles,areas,gap,margin,rotate,static_triangles,monitor,grid,b
                 high=min(upper)
             finally:
                 if not finished:monitor.abort_attempt(slots);monitor.abort_round()
-            if monitor.stage_deadline-time.monotonic()<.2:break
+            if limit-time.monotonic()<.2:break
         return accepted
     finally:
         try:release_temporary(backend)

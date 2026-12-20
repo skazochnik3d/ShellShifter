@@ -1,10 +1,13 @@
 """Collapsible UV group editors and a shared transient color display."""
+from html import escape
 from PySide2 import QtCore,QtGui,QtWidgets
 from uv_straight_qt5 import signals_blocked
 import maya.cmds as cmds
 import uv_straight_groups as model
+import uv_straight_language as language
 
 _display=globals().get('_display')
+_tiles=globals().get('_tiles')
 KEEP_TEXEL_OPTION = 'shellShifterKeepTexelGroups'
 
 
@@ -147,9 +150,241 @@ def display():
 
 
 def stop_display():
-    global _display
+    global _display,_tiles
+    if _tiles is not None:
+        _tiles.set_on(False);_tiles.deleteLater();_tiles=None
     if _display is not None:
         _display.clear();_display.deleteLater();_display=None
+
+
+class GroupTiles(QtCore.QObject):
+    """Texel Group squares. A shell dragged into a square joins that group; the name strip moves the square."""
+    changed=QtCore.Signal(bool)
+
+    def __init__(self):
+        super().__init__(QtWidgets.QApplication.instance())
+        self.on=False;self.state=None;self.payload=[];self.changes=None;self.gesture=None;self.carry=None;self.error='';self.pointer=None
+        self.timer=QtCore.QTimer(self);self.timer.setInterval(600);self.timer.timeout.connect(self.refresh)
+        self.drag=QtCore.QTimer(self);self.drag.setInterval(33);self.drag.timeout.connect(self.track)
+
+    def set_on(self,on):
+        import uv_straight_native as native
+        if on==self.on:return
+        if self.gesture is not None:self.finish()
+        self.carry=None;self.show_carry(None)
+        self.on=on
+        if on:
+            from uv_straight_changes import ChangeTracker
+            self.changes=ChangeTracker();self.state=None
+            if not cmds.about(batch=True) and not native._find_editors():
+                import maya.mel as mel
+                mel.eval('texturePanelShow()')
+            self.timer.start();self.refresh()
+        else:
+            self.timer.stop();self.changes.stop();self.changes=None;self.payload=[]
+            native.set_group_tiles([])
+        self.changed.emit(on)
+
+    def refresh(self):
+        import uv_straight_native as native
+        if not self.on or self.gesture is not None or self.carry is not None or native.uv_edit_busy():return
+        settling=self.changes.history_settling();self.timer.setInterval(100 if settling else 600)
+        if settling:
+            # Undo may have moved a square: hide the old places until they are read again.
+            if native._manager is not None:native._manager.group_tiles=[]
+            return
+        if QtWidgets.QApplication.mouseButtons()!=QtCore.Qt.NoButton:return
+        try:
+            state=model.fingerprint()
+            if (state!=self.state or self.changes.dirty or
+                    any(not handle.isValid() or not handle.isAlive() for handle,callbacks in self.changes.nodes.values())):
+                self.payload=self.build(model.snapshot(state));self.state=state;self.changes.clean()
+            if not cmds.about(batch=True):native.set_group_tiles(self.payload,self.input)
+            self.error=''
+        except (ValueError,RuntimeError) as error:
+            # Scene replacement may invalidate DAG paths between timer turns; the next turn retries.
+            self.state=None
+            if str(error)!=self.error:self.error=str(error);cmds.warning('ShellShifter Group Tiles: '+self.error)
+
+    def build(self,groups):
+        from uv_straight_texel_ui import DensityMesh
+        slots=model.tile_slots(groups);meshes={};shells={};result=[]
+        for group in groups:
+            if group['kind']!='texel':continue
+            count=0
+            for path,member in model.paths(group):
+                name=path.fullPathName()
+                if name not in meshes:
+                    meshes[name]=DensityMesh(path);shells[name]=list(model.face_shells(meshes[name]).values())
+                if meshes[name].uv_set==member['uv_set']:
+                    faces=set(member['faces']);count+=sum(shell<=faces for shell in shells[name])
+            if group.get('visible',True):
+                density='{:,.4f}'.format(group['density']).rstrip('0').rstrip('.')
+                result.append((group['id'],model.tile_cell(slots[group['id']]),tuple(group['color']),group['name'],density,count))
+        self.changes.watch(list(meshes.values()))
+        return result
+
+    def input(self,layer,event):
+        """UV Editor mouse events; True keeps the event from the Maya tool."""
+        kind=event.type();E=QtCore.QEvent
+        if kind in (E.MouseMove,E.MouseButtonPress,E.MouseButtonRelease):self.pointer=(layer,event.pos())
+        if self.carry is not None:
+            if kind==E.MouseMove:self.carry_to(event.pos())
+            elif kind==E.MouseButtonRelease and event.button()==QtCore.Qt.LeftButton:self.drop()
+            return kind in (E.MouseMove,E.MouseButtonPress,E.MouseButtonDblClick,E.MouseButtonRelease)
+        if kind==E.Leave:layer.set_hover_tile(None)
+        elif kind==E.MouseMove and event.buttons()==QtCore.Qt.NoButton:layer.set_hover_tile(layer.tile_strip(event.pos()))
+        elif kind in (E.MouseButtonPress,E.MouseButtonDblClick) and self.ready():
+            shift=event.modifiers()==QtCore.Qt.ShiftModifier
+            if event.button()==QtCore.Qt.LeftButton and (shift or event.modifiers()==QtCore.Qt.NoModifier):
+                group_id=layer.tile_strip(event.pos())
+                if group_id is not None:
+                    try:self.lift(layer,group_id,event.pos(),shift)
+                    except (ValueError,RuntimeError) as error:cmds.warning('ShellShifter Group Tiles: '+str(error))
+                    return True
+            self.press(event)
+        return False
+
+    def ready(self):
+        import uv_straight_native as native
+        if not self.on or self.gesture is not None or native.uv_edit_busy():return False
+        tool=(cmds.currentCtx() or '').lower()
+        # H/V segment picking stays compatible: its filter passes empty-space and shell presses
+        # and replays a press that turns into a drag, so squares and drops still see them.
+        return not ('shellshifter' in tool or 'uvstraight' in tool)
+
+    def lift(self,layer,group_id,point,everything):
+        from uv_straight_deps import np
+        import maya.api.OpenMaya as om
+        groups=model.snapshot();slots=model.tile_slots(groups)
+        if group_id not in slots:return
+        ids=set(slots) if everything else {group_id};outlines=[]
+        colors={group['id']:tuple(group['color']) for group in groups}
+        for owner,found in model.tile_shells(groups,ids).items():
+            for path,uv_set,uv_ids in found:
+                fn=om.MFnMesh(path);counts,assigned=(np.array(a,dtype=int) for a in fn.getAssignedUVs(uv_set))
+                counts=counts[counts>0];ends=np.cumsum(counts);following=np.arange(1,len(assigned)+1);following[ends-1]=ends-counts
+                edges=np.sort(np.stack((assigned,assigned[following]),axis=1),axis=1)
+                edges,uses=np.unique(edges[np.isin(edges[:,0],uv_ids)],axis=0,return_counts=True)
+                outlines.append((colors[owner],np.array(fn.getUVs(uv_set),dtype=float).T[edges[uses==1]]))
+        self.carry=dict(layer=layer,ids=ids,slots=slots,start=self.uv_point(layer,point),step=(0,0),conflict='',outlines=outlines)
+        self.drag.start()
+
+    @staticmethod
+    def uv_point(layer,point):
+        left,right,bottom,top=layer.uv_bounds
+        return left+point.x()*(right-left)/layer.width(),top-point.y()*(top-bottom)/layer.height()
+
+    def carry_to(self,point):
+        carry=self.carry;now=self.uv_point(carry['layer'],point)
+        offset=now[0]-carry['start'][0],now[1]-carry['start'][1]
+        carry['step']=step=round(offset[0]*2),round(offset[1]*2)
+        carry['conflict']=model.tile_conflict(carry['slots'],carry['ids'],step)
+        self.show_carry((carry['ids'],offset,(step[0]/2,step[1]/2),bool(carry['conflict']),carry['outlines']))
+
+    def show_carry(self,carried):
+        import uv_straight_native as native
+        if native._manager is not None:
+            for layer in native._manager.editors.values():layer.set_carried_tiles(carried)
+
+    def drop(self):
+        import uv_straight_native as native
+        carry=self.carry;self.carry=None;self.drag.stop()
+        try:
+            if carry['conflict']=='1001':cmds.warning('ShellShifter Group Tiles: tile 1001 is kept for the layout.')
+            elif carry['conflict']:cmds.warning('ShellShifter Group Tiles: this place is taken by '+model.get(carry['conflict'])['name']+'.')
+            elif carry['step']!=(0,0):
+                with native.uv_edit():model.move_tiles(carry['ids'],carry['step'])
+        except (ValueError,RuntimeError) as error:cmds.warning('ShellShifter Group Tiles: '+str(error))
+        self.show_carry(None);self.refresh()
+
+    def press(self,event):
+        if event.button() not in (QtCore.Qt.LeftButton,QtCore.Qt.MiddleButton) or event.modifiers()&QtCore.Qt.AltModifier:return
+        from uv_straight_qt_native import selected_mesh_shapes
+        import maya.api.OpenMaya as om
+        meshes=[]
+        for path,visible in selected_mesh_shapes(with_paths=True)[1]:
+            if visible:
+                fn=om.MFnMesh(path);uv_set=fn.currentUVSetName();meshes.append((path,uv_set,fn.getUVs(uv_set)))
+        if not meshes:return
+        # Maya commits the drag inside this chunk, so one Undo restores position and group.
+        chunk=cmds.undoInfo(query=True,state=True)
+        if chunk:cmds.undoInfo(openChunk=True,chunkName='ShellShifter Group Tiles')
+        self.gesture=(meshes,chunk);self.drag.start()
+
+    def drops(self,members=False):
+        """Whole shells moved by this drag, all for the square under the pointer, however far they reach.
+        Without a pointer (no UV Editor event yet) each shell goes by its own center."""
+        from uv_straight_deps import np
+        import maya.api.OpenMaya as om
+        targets={slot:group_id for group_id,slot in model.tile_slots(model.snapshot()).items()}
+        visible={tile[0] for tile in self.payload};result={}
+        pointer=targets.get(model.slot_at(*self.uv_point(*self.pointer))) if self.pointer else None
+        if self.pointer and pointer not in visible:return result
+        for path,uv_set,before in self.gesture[0]:
+            if not path.isValid():continue
+            fn=om.MFnMesh(path)
+            if fn.currentUVSetName()!=uv_set or fn.numUVs(uv_set)!=len(before[0]):continue
+            old=np.array(before,dtype=float);new=np.array(fn.getUVs(uv_set),dtype=float)
+            still=(np.abs(new-old)<=1e-6).all(axis=0)
+            if still.all():continue
+            ids,centers=model.shell_centers(fn,uv_set);fixed=set(ids[still].tolist());hits={}
+            for shell in set(ids.tolist())-fixed-{-1}:
+                group_id=pointer if self.pointer else targets.get(model.slot_at(*centers[shell].tolist()))
+                if group_id in visible:hits.setdefault(group_id,set()).add(shell)
+            if not hits:continue
+            if not members:
+                for group_id in hits:result[group_id]=True
+                continue
+            from types import SimpleNamespace
+            faces=model.face_shells(SimpleNamespace(fn=fn,uv_set=uv_set,shell_ids=ids))
+            for group_id,shells in hits.items():
+                owned=sorted(face for shell in shells for face in faces.get(shell,()))
+                if owned:result.setdefault(group_id,[]).append(dict(mesh=fn.uuid().asString(),uv_set=uv_set,topology=model.topology(fn),faces=owned))
+        return result
+
+    def highlight(self,ids):
+        import uv_straight_native as native
+        if native._manager is not None:
+            for layer in native._manager.editors.values():layer.set_hot_tiles(frozenset(ids))
+
+    def track(self):
+        if self.carry is not None:
+            # A lost release (another window took the mouse) puts the square back.
+            if QtWidgets.QApplication.mouseButtons()==QtCore.Qt.NoButton:self.carry=None;self.drag.stop();self.show_carry(None)
+            return
+        if QtWidgets.QApplication.mouseButtons()==QtCore.Qt.NoButton:self.finish();return
+        clock=QtCore.QElapsedTimer();clock.start()
+        try:self.highlight(self.drops())
+        except (ValueError,RuntimeError):pass
+        # Dense meshes get fewer highlight updates instead of a slow drag.
+        self.drag.setInterval(max(33,clock.elapsed()*4))
+
+    def finish(self):
+        import uv_straight_native as native
+        self.drag.stop();self.drag.setInterval(33)
+        try:
+            for group_id,members in self.drops(members=True).items():
+                held={(m['mesh'],m['uv_set']):set(m['faces']) for m in model.get(group_id)['members']}
+                if any(not set(m['faces'])<=held.get((m['mesh'],m['uv_set']),set()) for m in members):
+                    model.assign(group_id,members=members,undo=False)
+                from uv_straight_pack_ui import PREFIX
+                option=lambda key,default:cmds.optionVar(query=PREFIX+key) if cmds.optionVar(exists=PREFIX+key) else default
+                fresh={}
+                for m in members:fresh.setdefault((m['mesh'],m['uv_set']),set()).update(m['faces'])
+                with native.uv_edit():model.pack_tile(group_id,option('Resolution',4096),fresh,bool(option('Keep_Stacks',1)))
+        except (ValueError,RuntimeError) as error:cmds.warning('ShellShifter Group Tiles: '+str(error))
+        finally:
+            chunk=self.gesture[1];self.gesture=None
+            if chunk:cmds.undoInfo(closeChunk=True)
+            self.highlight(())
+        self.refresh()
+
+
+def tiles():
+    global _tiles
+    if _tiles is None:_tiles=GroupTiles()
+    return _tiles
 
 
 class TexelDensityField(QtWidgets.QDoubleSpinBox):
@@ -225,7 +460,10 @@ class GroupRow(QtWidgets.QWidget):
             from uv_straight_icons import icon
             self.eye.setChecked(group.get('visible',True))
             self.eye.setIcon(icon('eye' if group.get('visible',True) else 'eye_closed'))
-            self.label.setText(group['name']);self.label.setToolTip(group['name']+'\nRight-click → Rename to rename the group.')
+            empty=not group['members']
+            self.label.setTextFormat(QtCore.Qt.RichText if empty else QtCore.Qt.PlainText)
+            self.label.setText(escape(group['name'])+'&nbsp; <span style="color:#a4a4a4">{}</span>'.format(language.message('empty')) if empty else group['name'])
+            self.label.setToolTip(group['name']+'\nDouble-click: select the shells. Right-click: group actions.')
             self.label.setStyleSheet('color: '+('#e3e3e3' if group.get('visible',True) else '#929292')+';')
             rgb=','.join(str(round(c*255)) for c in group['color'])
             self.swatch.setStyleSheet('QPushButton { background: rgb('+rgb+'); border: 1px solid #b0b0b0; border-radius: 9px; padding: 0; }')
@@ -243,6 +481,44 @@ class GroupRow(QtWidgets.QWidget):
         super().mouseDoubleClickEvent(event)
 
 
+def has_uv_selection():
+    selected=cmds.ls(selection=True)
+    return bool(selected and cmds.polyListComponentConversion(selected,toUV=True))
+
+
+def painted_icon(paint):
+    pixmap=QtGui.QPixmap(36,36);pixmap.setDevicePixelRatio(2.);pixmap.fill(QtCore.Qt.transparent)
+    painter=QtGui.QPainter(pixmap);painter.setRenderHint(QtGui.QPainter.Antialiasing);paint(painter);painter.end()
+    return QtGui.QIcon(pixmap)
+
+
+def plus_icon():
+    def paint(painter):
+        painter.setPen(QtGui.QPen(QtGui.QColor('#f2f2f2'),1.8,QtCore.Qt.SolidLine,QtCore.Qt.RoundCap))
+        painter.drawLine(QtCore.QPointF(9,3.5),QtCore.QPointF(9,14.5));painter.drawLine(QtCore.QPointF(3.5,9),QtCore.QPointF(14.5,9))
+    return painted_icon(paint)
+
+
+def colors_icon():
+    def paint(painter):
+        painter.setPen(QtCore.Qt.NoPen)
+        for rgb,x,y in zip(model.PALETTE,(9,5.6,12.4),(6,11.8,11.8)):
+            painter.setBrush(QtGui.QColor.fromRgbF(*rgb));painter.drawEllipse(QtCore.QPointF(x,y),4,4)
+    return painted_icon(paint)
+
+
+def bar_button(icon,name,hint):
+    button=QtWidgets.QToolButton();button.setIcon(icon);button.setIconSize(QtCore.QSize(18,18));button.setFixedSize(28,24)
+    button.setFocusPolicy(QtCore.Qt.StrongFocus)
+    button.setAccessibleName(name);button.setToolTip(hint)
+    button.setStyleSheet('QToolButton { background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 0; }'
+                         'QToolButton:hover { background: #434343; }'
+                         'QToolButton:pressed { background: #3c3c3c; }'
+                         'QToolButton:checked { background: #354d70; border-color: #5072a1; }'
+                         'QToolButton:focus { border-color: #73a6eb; }')
+    return button
+
+
 class GroupPanel(QtWidgets.QWidget):
     def __init__(self,kind,window):
         super().__init__(window)
@@ -251,38 +527,44 @@ class GroupPanel(QtWidgets.QWidget):
         layout=QtWidgets.QVBoxLayout(self);layout.setContentsMargins(0,6,0,4);layout.setSpacing(4)
         self.list=QtWidgets.QListWidget();self.list.setObjectName(kind+'GroupsList')
         self.list.setMinimumWidth(0);self.list.setFixedHeight(100)
-        self.list.setStyleSheet('QListWidget { background: #292929; color: #dedede; border: 1px solid #505050; border-radius: 5px; outline: 0; }'
-                                'QListWidget::item { padding: 0; }'
-                                'QListWidget::item:selected { background: #465b70; }')
-        self.list.setToolTip('Eye: shell visibility in the UV Editor. Color and value on the right: group settings. Right-click → Rename.')
         self.list.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self.list_context_menu)
-        layout.addWidget(self.list)
-        row=QtWidgets.QHBoxLayout();row.setSpacing(4);layout.addLayout(row)
-        for title,hint,callback in (
-                ('New','Create a group from selected whole shells. A name is assigned automatically.',self.create),
-                ('Add','Add selected shells to the current group. They will be removed from another group of the same type.',lambda:self.edit_members(False)),
-                ('Remove','Remove selected shells only from the current group.',lambda:self.edit_members(True)),
-                ('Delete','Delete the group. UVs and geometry are preserved.',self.delete)):
-            button=QtWidgets.QPushButton(title);button.setToolTip(hint);button.setMinimumWidth(0)
-            button.setObjectName(kind+'Group'+title);button.clicked.connect(callback);row.addWidget(button)
-        row=QtWidgets.QHBoxLayout();layout.addLayout(row)
-        select=QtWidgets.QPushButton('Select Group');select.setToolTip("Select the group's shells in the current UV sets.")
-        select.clicked.connect(lambda:self.run(lambda:model.select(self.current_id())));row.addWidget(select)
-        self.colors=QtWidgets.QPushButton('Show Colors');self.colors.setCheckable(True)
-        self.colors.setToolTip('Toggle shell colors by group. This is independent of shell visibility (the eye in each row).')
-        self.colors.clicked.connect(lambda:self.run(lambda:display().show(kind)));row.addWidget(self.colors)
+        # The list and its + | colors bar share one frame (approved 2026-12-17).
+        box=QtWidgets.QFrame();box.setObjectName('groupsBox')
+        box.setStyleSheet('QFrame#groupsBox { background: #292929; border: 1px solid #505050; border-radius: 7px; }')
+        self.list.setStyleSheet('QListWidget { background: transparent; color: #dedede; border: 0; border-bottom: 1px solid #3c3c3c; border-radius: 0; outline: 0; }'
+                                'QListWidget::item { padding: 0; }'
+                                'QListWidget::item:selected { background: #465b70; }')
+        self.list.setToolTip('Double-click: select the shells. Right-click: group actions.')
+        column=QtWidgets.QVBoxLayout(box);column.setContentsMargins(1,1,1,1);column.setSpacing(0)
+        column.addWidget(self.list)
+        bar=QtWidgets.QHBoxLayout();bar.setContentsMargins(3,2,3,2);bar.setSpacing(6);column.addLayout(bar)
+        self.new_button=bar_button(plus_icon(),'New group','New group from the selected shells. With nothing selected, creates an empty group.')
+        self.new_button.setObjectName(kind+'GroupNew');self.new_button.clicked.connect(lambda *unused:self.create())
+        self.empty_hint=language.MessageLabel('No groups yet');self.empty_hint.setProperty('displayFieldLabel',True)
+        self.colors=bar_button(colors_icon(),'Show group colors','Toggle shell colors by group. This is independent of shell visibility (the eye in each row).')
+        self.colors.setObjectName(kind+'GroupColors');self.colors.setCheckable(True)
+        bar.addWidget(self.new_button);bar.addWidget(self.empty_hint);bar.addStretch(1);bar.addWidget(self.colors)
+        layout.addWidget(box)
+        self.colors.clicked.connect(lambda:self.run(lambda:display().show(kind)))
         display().changed.connect(self.color_state);self.colors.setChecked(display().kind==kind)
         if kind == 'texel':
-            from uv_straight_preview import VisibleCheckBox
-            self.keep_texel = VisibleCheckBox('Keep Texel Groups')
+            from uv_straight_preview import DisplaySwitch
+            self.group_tiles = DisplaySwitch('Group Tiles', chip=True)
+            self.group_tiles.setObjectName('groupTiles')
+            self.group_tiles.setToolTip('Show a colored square for every Texel Group in the neighboring UV tiles, up to four per tile. Drop shells with the pointer over a square to add them to the group; the shells in the square are packed tightly and scaled together to fill it, UV Stacks kept as in Packing. Drag a square by its name to another tile; hold Shift to move all squares.')
+            self.group_tiles.setChecked(tiles().on)
+            self.group_tiles.toggled.connect(lambda checked: self.run(lambda: tiles().set_on(checked)))
+            tiles().changed.connect(self.group_tiles.setChecked)
+            layout.addWidget(self.group_tiles)
+            self.keep_texel = DisplaySwitch('Keep Texel Groups', chip=True)
             self.keep_texel.setObjectName('keepTexelGroups')
             self.keep_texel.setToolTip('Pack at the exact Texel Group densities. If the shells do not fit, UVs stay unchanged.')
             self.keep_texel.setChecked(keep_texel_enabled())
             self.keep_texel.toggled.connect(
                 lambda checked: cmds.optionVar(intValue=(KEEP_TEXEL_OPTION, int(checked))))
             layout.addWidget(self.keep_texel)
-        self.status=QtWidgets.QLabel();self.status.setWordWrap(True);self.status.hide();layout.addWidget(self.status)
+        self.status=language.MessageLabel();self.status.setWordWrap(True);self.status.hide();layout.addWidget(self.status)
         self.timer=QtCore.QTimer(self);self.timer.setInterval(600);self.timer.timeout.connect(self.refresh)
         self.refresh(force=True)
 
@@ -309,13 +591,16 @@ class GroupPanel(QtWidgets.QWidget):
             import uv_straight_group_visibility as visibility
             if visibility._service is not None:visibility._service.poll()
             if display().kind:display().signature=None;display().refresh()
+            tiles().refresh()
             return result
         except (ValueError,RuntimeError) as error:
             self.status.setText(str(error));self.status.show()
 
     def create(self):
         density=self.window.texel_density_value.value() if hasattr(self.window,'texel_density_value') else model.DEFAULT_DENSITY
-        group_id=self.run(lambda:model.create(self.kind,density=density))
+        def make():
+            return model.create(self.kind,members=None if has_uv_selection() else [],density=density)
+        group_id=self.run(make)
         if group_id:self.select_row(group_id)
 
     def density_tooltip(self,group_id):
@@ -356,8 +641,18 @@ class GroupPanel(QtWidgets.QWidget):
 
     def make_context_menu(self,group_id):
         menu=QtWidgets.QMenu(self)
-        action=menu.addAction('Rename');action.setToolTip('Rename the group.')
-        action.triggered.connect(lambda:self.rename(group_id))
+        menu.setStyleSheet('QMenu::item:disabled { color: #888888; }')
+        members=any(group['id']==group_id and group['members'] for group in model.snapshot());selected=has_uv_selection()
+        for title,callback,enabled in (
+                ('Select Shells',lambda:self.run(lambda:model.select(group_id)),members),
+                ('Add Selected Shells',lambda:self.edit_members(False),selected),
+                ('Remove Selected Shells',lambda:self.edit_members(True),members and selected),
+                (None,None,None),
+                ('Rename…',lambda:self.rename(group_id),True),
+                ('Delete',self.delete,True)):
+            if title is None:menu.addSeparator();continue
+            action=menu.addAction(title);action.setEnabled(enabled)
+            action.triggered.connect(lambda *unused,callback=callback:callback())
         return menu
 
     def context_menu(self,group_id,position):
@@ -382,6 +677,12 @@ class GroupPanel(QtWidgets.QWidget):
             state=model.fingerprint()
             if not force and state==self.state:return
             groups=[group for group in model.read() if group['kind']==self.kind]
+            if self.kind=='texel':groups.sort(key=lambda g:(g['density'],g['name']))  # Same order as the colors.
+            resized=self.list.isHidden()==bool(groups)
+            self.list.setVisible(bool(groups))
+            self.empty_hint.setVisible(not groups)
+            if resized and self.isVisible():
+                QtCore.QTimer.singleShot(0,lambda:self.window.reflow_palette(self))
             current=self.list.currentItem();selected=current.data(QtCore.Qt.UserRole) if current else None
             ids=[self.list.item(i).data(QtCore.Qt.UserRole) for i in range(self.list.count())]
             # Keep inline editors alive while values, colors and eye states change.
@@ -403,21 +704,23 @@ class GroupPanel(QtWidgets.QWidget):
 
 
 def build(window,layout):
+    from uv_straight_preview import PaletteDisclosure
     row=QtWidgets.QHBoxLayout();row.setSpacing(4);layout.addLayout(row)
     window.uv_group_panels={};window.uv_group_buttons={}
     for kind,title in (('texel','Texel Groups'),('pack','Shell Groups')):
         panel=GroupPanel(kind,window);panel.hide();layout.addWidget(panel)
+        reveal = PaletteDisclosure(panel, window)
         button=QtWidgets.QPushButton(title);button.setCheckable(True);button.setMinimumWidth(0)
         button.setObjectName(kind+'GroupsToggle')
         button.setStyleSheet('QPushButton:checked { background: #4a6374; }')
         button.setToolTip('Expand '+('texel density groups.' if kind=='texel' else 'packing groups.'))
-        def toggle(checked,kind=kind,panel=panel):
+        def toggle(checked,kind=kind,reveal=reveal):
             if checked:
                 for other,control in window.uv_group_buttons.items():
                     if other!=kind:control.setChecked(False)
             elif display().kind==kind:
                 display().clear()
-            panel.setVisible(checked)
+            reveal.set_open(checked)
             if hasattr(window,'adjust_popup_size'):QtCore.QTimer.singleShot(0,window.adjust_popup_size)
         button.toggled.connect(toggle)
         row.addWidget(button);window.uv_group_panels[kind]=panel;window.uv_group_buttons[kind]=button

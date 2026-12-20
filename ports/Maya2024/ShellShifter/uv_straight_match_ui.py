@@ -65,6 +65,7 @@ class TransferTask(QtCore.QRunnable):
 
 class MatchController(StackController):
     TITLE='Transfer UVs'
+    CAPTION='Transfer'
 
     def __init__(self,window,layout):
         super().__init__(window,layout)
@@ -91,7 +92,7 @@ class MatchController(StackController):
         try:
             self.prepared=self.prepare()
             self.ticket=Ticket(self.prepared['records'],self.signals)
-            self.button.setText('Stop Matching')
+            self.button.setText('Stop')
             self.status.setText('Matching {} target meshes…'.format(len(self.prepared['meshes'])-1))
             QtCore.QThreadPool.globalInstance().start(TransferTask(self.ticket))
         except Exception as error:
@@ -102,7 +103,7 @@ class MatchController(StackController):
 
     def finished(self,ticket):
         if ticket is not self.ticket or ticket.cancelled.is_set():return
-        prepared=self.prepared;self.ticket=self.prepared=None;self.button.setText(self.TITLE)
+        prepared=self.prepared;self.ticket=self.prepared=None;self.button.setText(self.CAPTION)
         try:
             if ticket.error:raise ValueError(ticket.error)
             if ticket.plan is None:raise ValueError('Matching did not finish.')

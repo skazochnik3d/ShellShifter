@@ -6,6 +6,25 @@ from PySide6 import QtCore, QtWidgets
 _active = None
 
 
+PROGRESS_STYLE = """
+    QDialog { background: #2e2e2e; color: #ededed; }
+    QLabel { color: #ededed; }
+    QPushButton {
+        background: #3b3b3b; color: #ededed; border: 1px solid #515151;
+        border-radius: 8px; padding: 6px 12px;
+    }
+    QPushButton:hover { background: #494949; }
+    QPushButton:pressed { background: #303030; }
+    QPushButton:focus { border-color: #73a6eb; }
+    QPushButton:disabled { color: #969696; background: #2e2e2e; }
+    QProgressBar {
+        background: #242424; border: 0; border-radius: 4px;
+        text-align: center; color: white; min-height: 16px;
+    }
+    QProgressBar::chunk { background: #42668f; border-radius: 4px; }
+"""
+
+
 class PreparationCancelled(Exception):
     pass
 
@@ -50,35 +69,32 @@ class PackingProgress(QtWidgets.QDialog):
         self.setWindowTitle('Packing UVs')
         self.setWindowModality(QtCore.Qt.ApplicationModal)
         self.setMinimumWidth(380)
-        self.setStyleSheet('QDialog { background: #343434; color: #ededed; }'
-                          'QLabel { color: #ededed; }'
-                          'QPushButton { background: #565656; color: #ededed; border: 0;'
-                          'border-radius: 12px; padding: 7px 14px; }'
-                          'QPushButton:hover { background: #657681; }'
-                          'QProgressBar { background: #262626; border: 0; border-radius: 4px;'
-                          'text-align: center; color: white; min-height: 16px; }'
-                          'QProgressBar::chunk { background: #5389a5; border-radius: 4px; }')
+        self.setStyleSheet(PROGRESS_STYLE)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(10)
-        self.phase = QtWidgets.QLabel('Reading UV shells…')
+        from uv_straight_language import MessageLabel
+        self.phase = MessageLabel('Reading UV shells…')
         self.bar = QtWidgets.QProgressBar()
         self.bar.setRange(0,0)
-        self.free = QtWidgets.QLabel('Free space: —')
+        self.free = MessageLabel('Free space: —')
         self.free.setToolTip('A preliminary estimate is shown during the search. The final result uses the UV union area: overlapping regions count once. Padding is included in free space.')
-        self.iterations = QtWidgets.QLabel('Iterations: 0')
+        self.iterations = MessageLabel('Iterations: 0')
         self.iterations.setToolTip('GPU: completed search cycles; one GPU batch counts once. CPU: completed independent trials. The two counters are shown separately.')
-        self.layouts = QtWidgets.QLabel('Layouts: 0 · Improvements: 0')
+        self.layouts = MessageLabel('Layouts: 0 · Improvements: 0')
         self.layouts.setToolTip('Total complete layouts from GPU and CPU. Improvements count changes to their shared best result, including accepted CPU improvements once.')
         stats = QtWidgets.QHBoxLayout()
         stats.addWidget(self.free,1); stats.addWidget(self.iterations)
-        self.elapsed = QtWidgets.QLabel('Elapsed: 0.0 s')
-        self.engine = QtWidgets.QLabel('Preparing…')
-        self.hint = QtWidgets.QLabel()
+        self.elapsed = MessageLabel('Elapsed: 0.0 s')
+        self.engine = MessageLabel('Preparing…')
+        self.hint = MessageLabel()
+        self.hint.palette_height = False
         self.hint.setWordWrap(True)
         self.hint.hide()
-        self.stop = QtWidgets.QPushButton('Stop')
+        self.stop = QtWidgets.QPushButton('Stop Search')
         self.stop.setToolTip('Stop searching and apply the best complete layout. If Fill Gaps is enabled, a final pass redistributes small shells; that pass can be stopped separately.')
         self.stop.clicked.connect(self.request_stop)
+        from uv_straight_preview import DisplayButtonFeedback
+        DisplayButtonFeedback(self.stop)
         layout.addWidget(self.phase); layout.addWidget(self.bar)
         layout.addLayout(stats);layout.addWidget(self.layouts);layout.addWidget(self.elapsed);layout.addWidget(self.engine)
         layout.addWidget(self.hint); layout.addWidget(self.stop)
@@ -166,7 +182,7 @@ class PackingProgress(QtWidgets.QDialog):
             self.hint.hide()
         else:
             self.free.setText('Free space: calculating…')
-            self.stop.setText('Stop')
+            self.stop.setText('Stop Search')
             self.hint.setText('No complete layout yet. Stopping now leaves UVs unchanged.')
             self.hint.show()
 

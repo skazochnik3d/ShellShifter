@@ -16,7 +16,7 @@ PANEL_SIZE = 22
 PIE_SIZE = 18
 RASTER_SIZE = 96
 RASTER_ATLAS=Path(__file__).resolve().parent/'assets'/'shellshifter_icons.png'
-REVISION='v13_20261108_aa_'+(hashlib.sha256(RASTER_ATLAS.read_bytes()).hexdigest()[:12] if RASTER_ATLAS.is_file() else 'svg')
+REVISION='v13_20261211_objects4_'+(hashlib.sha256(RASTER_ATLAS.read_bytes()).hexdigest()[:12] if RASTER_ATLAS.is_file() else 'svg')
 RASTER_KEYS=('mesh','quad','unfold','orient','relax','stack','flip_u','flip_v','rotate_ccw','rotate_cw','pick')
 _raster_atlas=None
 _raster_images={}
@@ -30,7 +30,7 @@ ACTION_ICONS = {
     'uv_to_square': 'to_square', 'uv_to_rectangle': 'to_rectangle',
     'mark_h': 'H', 'mark_v': 'V', 'auto_hv': 'auto', 'unpin': 'unpin',
     'pick_toggle': 'pick', 'pick_auto': 'auto', 'pick_h': 'H', 'pick_v': 'V', 'pick_axes_auto': 'auto',
-    'straighten_quads': 'quad', 'orient': 'orient',
+    'straighten_quads': 'quad', 'orient': 'orient', 'cut_edges': 'cut', 'sew_edges': 'sew',
     'checker_apply': 'checker', 'checker_gray': 'checker',
     'checker_color': 'checker_color', 'checker_remove': 'checker_remove',
     'tiles_down': 'tiles_down', 'tiles_up': 'tiles_up',
@@ -263,6 +263,10 @@ BODIES.update({
     'material_pinned': '<path d="M12 17v5m-5-20h10v3h-2v5l4 4v3H5v-3l4-4V5H7Z" stroke="#e5edf3" fill="#e5edf3"/>',
 })
 
+# Object icons approved 2026-12-11 replace these atlas cells and old bodies.
+VECTOR_OVERRIDES=('unfold','relax','orient')
+BODIES.update({'unfold': '<g transform="translate(0 -2.5)"><g class="o" stroke="#2f5a7a" stroke-width="1.1"><path d="M10.5 12.5V10.1C10.5 8.7 11.5 7.7 12.9 7.7H21V12.5H18.8V9.9H13.3C12.9 9.9 12.7 10.1 12.7 10.5V12.5Z" fill="#e5edf3"/><path d="M3 19.5C4.5 14.8 8.5 12.5 14 12.5H21V19.5Z" fill="#73bde9"/><path d="M2.6 19.5H21.4V21.5H2.6Z" fill="#cfd8e2"/><path d="M7 16.1C8.4 14.7 10.4 14.1 13 14.1" stroke="#ffffff" stroke-width="1.1" stroke-opacity=".75"/></g></g>', 'relax': '<path d="M2 16.5C6 15.5 9 16.5 12 16S18 15 22 16V22H2Z" fill="#5cc0ea" stroke="none"/><path d="M3 17.6C5 17 6.5 17.6 8 17.3" stroke="#ffffff" stroke-width=".9" stroke-opacity=".8"/><g class="o" stroke="#8a6416" stroke-width="1.1"><path d="M2 22V19.5C7 17 15 17 22 20V22Z" fill="#f1d39b"/></g><g class="o" stroke="#5e3d1c" stroke-width="1.1"><path d="M12.5 19C12.5 14 13 9.5 15.5 6.3" stroke="#a8743f" stroke-width="1.8" fill="none"/><path d="M5.5 19.5C5.5 16.5 5.6 14 7 12" stroke="#a8743f" stroke-width="1.5" fill="none"/></g><g class="o" stroke="#22693a" stroke-width="1.1"><path d="M15.5 6.3C12.5 3.2 8.5 3.6 6.5 6.4C9.5 5.2 12.5 5.5 15.5 6.3Z" fill="#4fb36a"/><path d="M15.5 6.3C17 2.8 20.5 2.2 22.5 4.6C19.5 4.3 17.5 5 15.5 6.3Z" fill="#4fb36a"/><path d="M15.5 6.3C12.5 6.8 10.2 9 9.7 12C11.6 9.6 13.4 8.2 15.5 6.3Z" fill="#3c9a56"/><path d="M15.5 6.3C18.5 6.3 21 8.4 21.8 11.4C19.6 9.2 17.6 8 15.5 6.3Z" fill="#3c9a56"/><path d="M7 12C5.4 10.2 3.2 10.4 2 12C3.8 11.5 5.4 11.6 7 12ZM7 12C8.2 10 10.4 9.8 11.6 11.2C9.8 11 8.4 11.3 7 12ZM7 12C5.5 12.6 4.6 14 4.5 15.5C5.4 14.1 6.2 13.1 7 12Z" fill="#4fb36a"/></g><circle cx="15" cy="7.6" r="1" fill="#7a4f26"/><circle cx="16.4" cy="7.4" r="1" fill="#7a4f26"/>', 'orient': '<g class="o" stroke="#8a5a1e" stroke-width="1.1"><rect x="10.3" y="1" width="3.4" height="3" rx="1" fill="#c48a4e"/><circle cx="12" cy="13" r="9.5" fill="#e4ad60"/><circle cx="12" cy="13" r="7" fill="#f4f0e6"/></g><path d="M12 6.5V8M12 18V19.5M5.5 13H7M17 13H18.5" stroke="#8a5a1e" stroke-width="1.1"/><g transform="rotate(40 12 13)"><path d="M12 7L14 13H10Z" fill="#e5544b" stroke="#8f2a24" stroke-width=".9"/><path d="M12 19L10 13H14Z" fill="#6b7a89" stroke="#3d4650" stroke-width=".9"/></g><circle cx="12" cy="13" r="1.2" fill="#8a5a1e"/><path d="M6.8 8.6A7 7 0 0 1 9.5 6.6" stroke="#ffffff" stroke-width="1.1" stroke-opacity=".7"/>', 'pack_other': '<g class="o" stroke="#6b4423" stroke-width="1.1"><path d="M15.6 2.2L19.2 3.4L16.2 12L12.6 10.8Z" fill="#f1e4c5"/><rect x="5.6" y="4.5" width="4.5" height="8.5" rx=".6" fill="#5c8fd6" stroke="#2f5a99" transform="rotate(-14 7.8 8.5)"/><circle cx="10.4" cy="6.6" r="1.3" fill="#c98d55"/><circle cx="14.6" cy="6.6" r="1.3" fill="#c98d55"/><circle cx="12.5" cy="9" r="3.1" fill="#c98d55"/><circle cx="11.4" cy="8.6" r=".55" fill="#3d2a18" stroke="none"/><circle cx="13.6" cy="8.6" r=".55" fill="#3d2a18" stroke="none"/><path d="M4 11.5L1.5 8H7L8.5 11.5ZM20 11.5L22.5 8H17L15.5 11.5Z" fill="#e3b06c"/><rect x="4" y="11.5" width="16" height="10" rx=".8" fill="#b9824a"/><path d="M4 14.8H20" stroke="#e6c28f" stroke-width="1" stroke-dasharray="1.6 1.3"/><rect x="13.5" y="16.5" width="4.5" height="3" rx=".4" fill="#f4f0e6" stroke-width=".8"/></g>'})
+
 
 def svg(action, dark=False, highlight=False):
     accent = '#202830' if dark else '#ffad66' if highlight else ACCENTS.get(action,'#dba775')
@@ -322,7 +326,7 @@ def paint_icon(painter, rect, action, dark=False, highlight=False):
 def raster_image(action,dark=False):
     """Use the edited sheet verbatim, including its outline outside old bounds."""
     global _raster_atlas
-    if action not in RASTER_KEYS:return None
+    if action not in RASTER_KEYS or action in VECTOR_OVERRIDES:return None
     key=(action,bool(dark))
     if key not in _raster_images:
         if _raster_atlas is None:_raster_atlas=QtGui.QImage(str(RASTER_ATLAS))
@@ -408,3 +412,23 @@ class ActionButton(QtWidgets.QPushButton):
         paint_icon(painter,QtCore.QRectF(7,(self.height()-size)*.5,size,size),
                    self.icon_action,self.icon_dark)
         painter.end()
+
+# Unwrap cards draw task_* icons; use the approved object icons there too.
+for _name in ('unfold','relax','orient'):BODIES['task_'+_name]=BODIES[_name]
+
+# Straighten (pressed trousers), Stack Shells (puzzle), Transfer UVs (truck), 2026-12-11.
+BODIES.update({
+    'quad': '<g class="o" stroke="#2f5a99" stroke-width="1.1"><path d="M5 5H19L19.8 22H13.6L12 10.5L10.4 22H4.2Z" fill="#5c8fd6"/><rect x="5" y="2" width="14" height="3" rx=".6" fill="#3f6fb5"/></g><path d="M5.6 5.6C7 7.3 8.6 7.3 9.4 5.6M18.4 5.6C17 7.3 15.4 7.3 14.6 5.6M12 5V9" stroke="#a9c7f2" stroke-width=".8"/><circle cx="12" cy="3.5" r=".8" fill="#e4ad60"/>',
+    'stack': '<g class="o" stroke="#22693a" stroke-width="1.1"><path d="M12 7H14.6C13.8 5.2 14.9 3.3 16.6 3.3S19.4 5.2 18.6 7H22V19H12V14.4C14 15.4 15.8 14.2 15.8 12.6S14 9.8 12 10.8Z" fill="#4fb36a"/></g><g class="o" stroke="#8a5a1e" stroke-width="1.1"><path d="M2 7H12V10.8C14 9.8 15.8 11 15.8 12.6S14 15.4 12 14.4V19H8.6C9.4 20.8 8.3 22.2 6.8 22.2S4.2 20.8 5 19H2Z" fill="#e4ad60"/></g><path d="M3.6 9V12.5M13.6 9H20" stroke="#ffffff" stroke-width="1" stroke-opacity=".6"/>',
+    'match': '<g class="o" stroke="#8a5a1e" stroke-width="1.1"><rect x="1.5" y="4.5" width="12.5" height="12.5" rx="1" fill="#e4ad60"/></g><path d="M4 7.5H11.5M4 10.5H9" stroke="#f8e3bf" stroke-width="1"/><g class="o" stroke="#8f2a24" stroke-width="1.1"><path d="M14 8.5H18.5L22 12.6V17H14Z" fill="#e5544b"/></g><path d="M15.4 10H18L20.2 12.5H15.4Z" fill="#cfe8f7" stroke="none"/><g class="o" stroke="#202830" stroke-width="1.1"><circle cx="6" cy="18.6" r="2.6" fill="#3d4650"/><circle cx="17.6" cy="18.6" r="2.6" fill="#3d4650"/></g><circle cx="6" cy="18.6" r=".9" fill="#cfd8e2"/><circle cx="17.6" cy="18.6" r=".9" fill="#cfd8e2"/>',
+})
+# Cut (scissors) and Sew (spool and needle), 2026-12-17.
+BODIES.update({
+    'cut': '<g stroke="#4d5864" stroke-width="1.1"><path d="M17.6 1.8C18.9 4.2 18.6 6.4 17.4 8.3L10.4 17L8.4 15.5Z" fill="#b3bfcb"/><path d="M6.4 1.8C5.1 4.2 5.4 6.4 6.6 8.3L13.6 17L15.6 15.5Z" fill="#e5edf3"/></g><g stroke="#8f2a24" stroke-width="4.2"><circle cx="6.6" cy="18.6" r="2.7"/><circle cx="17.4" cy="18.6" r="2.7"/></g><g stroke="#e5544b" stroke-width="2.1"><circle cx="6.6" cy="18.6" r="2.7"/><circle cx="17.4" cy="18.6" r="2.7"/></g><circle cx="12" cy="13.2" r="1" fill="#4d5864"/>',
+    'sew': '<g stroke="#22693a" stroke-width="1.1"><rect x="3.6" y="6" width="9.8" height="12" fill="#4fb36a"/></g><path d="M4.6 9.2L12.4 8M4.6 12.2L12.4 11M4.6 15.2L12.4 14" stroke="#a6e0b5" stroke-width="1"/><g stroke="#8a5a1e" stroke-width="1.1"><rect x="2" y="3" width="13" height="3.4" rx="1" fill="#e4ad60"/><rect x="2" y="17.6" width="13" height="3.4" rx="1" fill="#e4ad60"/></g><path d="M13.4 15C16.5 16.5 16 10.5 18.2 7.6C18.8 6.6 19.6 5.4 20.2 4.6" stroke="#4fb36a" stroke-width="1.5"/><path d="M19.2 2.6C20 1.4 22 1.9 21.8 3.4L18 22Z" fill="#e5edf3" stroke="#4d5864" stroke-width="1.1"/><path d="M20.5 4L20.2 5.6" stroke="#4d5864" stroke-width="1.1"/>',
+})
+ACTION_ICONS['match_uvs']='match'
+BUTTONS.update({_t:'match' for _a,_,_t in CATALOG if _a=='match_uvs'})
+for _name,_key in (('quad','quad'),('stack','stack'),('transfer','match'),('cut','cut'),('sew','sew')):BODIES['task_'+_name]=BODIES[_key]
+VECTOR_OVERRIDES=('unfold','relax','orient','quad','stack')  # installed copies still read quad/stack from the atlas
+REVISION+='_tools5'  # menu PNG cache is keyed by REVISION

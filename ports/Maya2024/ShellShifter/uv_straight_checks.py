@@ -28,6 +28,9 @@ class HardEdgeWithoutSeam:
     edge_id: int
     uv_pair: tuple
     world_segment: tuple
+    vertices: tuple
+    faces: tuple
+    crease: float  # Signed angle between the faces in degrees, negative when concave.
 
 
 @dataclass
@@ -94,6 +97,31 @@ def select_small_shells(minimum_pixels=1.0, texture_size=2048):
                   for shell in shells for index in shell.uv_ids]
     uv.select_uv_shell_components(components)
     return shells
+
+
+def fix_small_shells(minimum_pixels=1.0, texture_size=2048):
+    """Scale each selected small/thin shell by the smallest factor that brings it to the threshold."""
+    import uv_straight as uv
+    # A hair above the limit so float rounding cannot leave a shell just under it.
+    target = float(minimum_pixels)*1.001
+    plans, skipped = [], 0
+    for shell in find_small_shells(minimum_pixels, texture_size):
+        limit = shell.limiting_size_pixels
+        if limit <= 1e-9:
+            skipped += 1  # collapsed to a line or point: scaling cannot give it width
+            continue
+        scale = target/limit
+        points = [shell.mesh.points[index] for index in shell.uv_ids]
+        center = (sum(point[0] for point in points)/len(points),
+                  sum(point[1] for point in points)/len(points))
+        plans.append((shell.mesh, {index: (center[0]+(shell.mesh.points[index][0]-center[0])*scale,
+                                           center[1]+(shell.mesh.points[index][1]-center[1])*scale)
+                                   for index in shell.uv_ids}))
+    if plans:
+        with uv._undo('ShellShifter Fix Small Shells'):
+            for mesh, positions in plans:
+                mesh.write(positions)
+    return len(plans), skipped
 
 
 def select_zero_area_shells():
@@ -163,8 +191,57 @@ def find_hard_edges_without_seams():
             if world is None:
                 world = fn.getPoints(om.MSpace.kWorld)
             segment = (tuple(world[first])[:3], tuple(world[second])[:3])
-            result.append(HardEdgeWithoutSeam(mesh, edge_id, uv_pair, segment))
+            normals = [fn.getPolygonNormal(face, om.MSpace.kWorld) for face in adjacent]
+            order = list(face_uvs[adjacent[0]])
+            forward = order[(order.index(first)+1) % len(order)] == second
+            along = om.MVector(world[second]-world[first])*(1 if forward else -1)
+            crease = math.degrees(normals[0].angle(normals[1]))
+            if (normals[0] ^ normals[1])*along < 0:
+                crease = -crease
+            result.append(HardEdgeWithoutSeam(mesh, edge_id, uv_pair, segment,
+                                              (first, second), tuple(adjacent), crease))
     return result
+
+
+def hard_edge_loops(issues):
+    """Group the found edges into the loops they form, in scan order.
+
+    Two edges meeting at a vertex always continue each other. At a junction the
+    straightest pair with an equal crease goes first, so a bolt's rim stays apart
+    from its side edges; equally good pairs (a cube corner) all join.
+    """
+    parent = list(range(len(issues)))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    corners = {}
+    for index, issue in enumerate(issues):
+        for end, vertex in enumerate(issue.vertices):
+            here, there = issue.world_segment[end], issue.world_segment[1-end]
+            away = om.MVector(there)-om.MVector(here)
+            corners.setdefault((issue.mesh.name, vertex), []).append((index, away))
+    for meeting in corners.values():
+        pairs = []
+        for place, (first, away) in enumerate(meeting):
+            for second, other in meeting[place+1:]:
+                turn = 180-math.degrees(away.angle(other))
+                same = abs(issues[first].crease-issues[second].crease) <= 5
+                if len(meeting) == 2 or same or turn <= 60:
+                    pairs.append((not same, round(turn), first, second))
+        used = {}
+        for differs, turn, first, second in sorted(pairs):
+            score = (differs, turn)
+            if used.get(first, score) == score and used.get(second, score) == score:
+                used[first] = used[second] = score
+                parent[root(second)] = root(first)
+    loops = {}
+    for index, issue in enumerate(issues):
+        loops.setdefault(root(index), []).append(issue)
+    return list(loops.values())
 
 
 def show_hard_edges_without_seams(select_edges=True):

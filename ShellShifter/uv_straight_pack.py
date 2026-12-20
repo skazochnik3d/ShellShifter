@@ -267,9 +267,18 @@ def _uv_face_group_mode():
     editors=[editor for editor in editors if cmds.textureWindow(editor,exists=True)]
     editors=sorted(editors,key=lambda editor:editor!=focus)
     for editor in editors:
-        control=cmds.textureWindow(editor,query=True,control=True)
-        if editor==focus or (control and not cmds.control(control,query=True,isObscured=True)):
-            return bool(cmds.textureWindow(editor,query=True,useFaceGroup=True))
+        try:
+            if editor != focus:
+                control = cmds.textureWindow(editor, query=True, control=True)
+                # Maya returns the string 'NONE' for an editor without a live UI.
+                if not control or not cmds.control(control, exists=True):
+                    continue
+                if cmds.control(control, query=True, isObscured=True):
+                    continue
+            return bool(cmds.textureWindow(editor, query=True, useFaceGroup=True))
+        except RuntimeError:
+            # Workspace restoration can replace an editor between queries.
+            continue
     return False
 
 
@@ -340,6 +349,14 @@ def _triangles_by_shell(mesh, material_faces=None, points=None, owners=None, che
             group.append(tuple(points[mapping[v]] for v in vertices[offset:offset+3]))
             offset += 3
     return result
+
+
+def _shell_triangles(mesh):
+    import uv_straight_pack_native as native
+    if native.available():
+        try:return native.triangles(mesh)
+        except native.NativeError:pass
+    return _triangles_by_shell(mesh)
 
 
 def _triangle_area(triangle):
@@ -445,7 +462,7 @@ def prepare(meshes, resolution, spacing_px, margin_px=20, normalize_density=True
     triangles_by_mesh = {}
     for mesh_index, mesh in enumerate(meshes):
         if progress: progress('Reading shell outlines...', mesh_index, len(meshes))
-        triangles_by_mesh[id(mesh)]=_triangles_by_shell(mesh)
+        triangles_by_mesh[id(mesh)]=_shell_triangles(mesh)
     from uv_straight_pack_prepare import PreparationCPU
     with PreparationCPU(progress,enabled=len(records)>=512) as numerical:
         overlap_labels={}
@@ -921,11 +938,13 @@ def _plan(data, monitor, cancel, backend):
         elif method=='contours' and obstacles:
             # Bounding boxes can overfill a tile where the true contours fit.
             # Keep this optional seed short, including obstacle subtraction.
-            previous_deadline=monitor.stage_deadline
-            monitor.stage_deadline=time.monotonic()+min(2.,(monitor.seconds or 20.)*.1)
-            try:layout_rectangles(boxes,gap,margin,rotate,obstacles,monitor,target_size)
-            except (StageExpired,ValueError):pass
-            finally:monitor.stage_deadline=previous_deadline
+            # From 400 groups not even one attempt completes within this stage.
+            if len(boxes)<400:
+                previous_deadline=monitor.stage_deadline
+                monitor.stage_deadline=time.monotonic()+min(2.,(monitor.seconds or 20.)*.1)
+                try:layout_rectangles(boxes,gap,margin,rotate,obstacles,monitor,target_size)
+                except (StageExpired,ValueError):pass
+                finally:monitor.stage_deadline=previous_deadline
         elif method == 'compact' or obstacles:
             # Contours only need a cheap complete seed; avoid a long rectangle
             # search before the contour search on large unobstructed selections.

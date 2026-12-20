@@ -1,6 +1,7 @@
 """Vectorized metric warmup and per-mesh transactions for Unfold/Relax."""
 from collections import defaultdict
 from copy import copy
+import heapq
 import os
 import time
 from uv_straight_deps import np
@@ -23,6 +24,7 @@ def warmup(positions, neighbors, locked, stiff_edges, anchors, anchor_weight,
     triangles=np.array([[index[i] for i in tri] for tri in orientation],dtype=int).reshape(-1,3)
     signs=np.array([v[0] for v in orientation.values()]);minimum=np.array([v[1] for v in orientation.values()])
     span=max(float(np.ptp(p,axis=0).max()),1e-12);stable=0;completed=0
+    incident = None
     for iteration in range(iterations):
         check=adaptive and iteration>=19 and iteration%5==4
         previous=p.copy() if check else None
@@ -34,7 +36,8 @@ def warmup(positions, neighbors, locked, stiff_edges, anchors, anchor_weight,
         p+=np.where(free&(total>0)[:,None],.5*(proposed-p),0.)
         ab=p[triangles[:,1]]-p[triangles[:,0]];ac=p[triangles[:,2]]-p[triangles[:,0]]
         completed=iteration+1
-        if np.all(signs*(ab[:,0]*ac[:,1]-ab[:,1]*ac[:,0])>=minimum):
+        bad = signs*(ab[:,0]*ac[:,1]-ab[:,1]*ac[:,0]) < minimum
+        if not bad.any():
             if check:
                 stable=stable+1 if float(np.max(np.abs(p-previous)))<=span*1e-7 else 0
                 if stable>=3:break
@@ -42,7 +45,15 @@ def warmup(positions, neighbors, locked, stiff_edges, anchors, anchor_weight,
         stable=0
         # Repairs may affect the following triangle. Preserve the original
         # Gauss-Seidel order rather than correcting all bad faces in parallel.
-        for tri,sign,floor in zip(triangles,signs,minimum):
+        if incident is None:
+            incident = [[] for _ in ids]
+            for row, corners in enumerate(triangles):
+                for v in corners:
+                    incident[v].append(row)
+        pending = np.flatnonzero(bad).tolist()
+        while pending:
+            row = heapq.heappop(pending)
+            tri,sign,floor = triangles[row],signs[row],minimum[row]
             pa,pb,pc=p[tri];area=sign*((pb[0]-pa[0])*(pc[1]-pa[1])-(pb[1]-pa[1])*(pc[0]-pa[0]))
             if area>=floor:continue
             gradient=np.array([[pb[1]-pc[1],pc[0]-pb[0]],
@@ -51,7 +62,12 @@ def warmup(positions, neighbors, locked, stiff_edges, anchors, anchor_weight,
             gradient*=free[tri];denom=float(np.sum(gradient**2))
             if denom<1e-16:continue
             amount=min((floor-area)/denom,.25)
-            for n,i in enumerate(tri):p[i]+=.35*amount*sign*gradient[n]
+            for n,i in enumerate(tri):
+                p[i]+=.35*amount*sign*gradient[n]
+                for other in incident[i]:
+                    if other>row and not bad[other]:
+                        bad[other] = True
+                        heapq.heappush(pending,other)
     if diagnostics is not None:diagnostics['warmup_iterations']=completed
     return {i:list(p[index[i]]) for i in ids}
 
@@ -136,10 +152,12 @@ def simple_boundary(pairs,positions):
     ids=np.array(pairs,dtype=int);points=np.array([[positions[a],positions[b]] for a,b in pairs])
     span=max(float(np.ptp(points.reshape(-1,2),axis=0).max()),1e-12)
     points=(points-points[0,0])/span;lo=points.min(axis=1);hi=points.max(axis=1)
-    first,second=np.triu_indices(len(points),1)
-    overlap=np.all(hi[second]>=lo[first]-1e-10,axis=1)&np.all(lo[second]<=hi[first]+1e-10,axis=1)
+    # Reject disjoint boxes before allocating pairs of edge indices.
+    x = hi[:, 0, None] >= lo[None, :, 0] - 1e-10
+    y = hi[:, 1, None] >= lo[None, :, 1] - 1e-10
+    first,second = np.nonzero(np.triu(x & x.T & y & y.T, 1))
     independent=np.all(ids[second]!=ids[first,0,None],axis=1)&np.all(ids[second]!=ids[first,1,None],axis=1)
-    first,second=first[overlap&independent],second[overlap&independent]
+    first,second=first[independent],second[independent]
     a,b=points[first,0],points[first,1]
     c,d=points[second,0],points[second,1]
     ab,cd=b-a,d-c
@@ -149,19 +167,68 @@ def simple_boundary(pairs,positions):
     return not np.any((x*y<=1e-20)&(u*v<=1e-20))
 
 
-def preserve_orientation(positions,reference,faces,diagnostics=None):
-    """Backtrack a free solve if a quad becomes concave on its other diagonal."""
-    if any(len(face) not in (3,4) for face in faces):return positions
+def preserve_orientation(positions,reference,faces,diagnostics=None, *, guided=(), pins=(), axis=None):
+    """Guard triangle winding while retaining exact constraints for guided solves."""
+    if not guided and any(len(face) not in (3,4) for face in faces):return positions
     ids=sorted(positions);index={i:n for n,i in enumerate(ids)};triangles=[]
     for face in faces:
         triangles.extend((face[0],face[j],face[j+1]) for j in range(1,len(face)-1))
         if len(face)==4:triangles.extend(((face[0],face[1],face[3]),(face[1],face[2],face[3])))
     if not triangles:return positions
     tri=np.array([[index[i] for i in t] for t in triangles]);base=np.array([reference[i] for i in ids])
-    result=np.array([positions[i] for i in ids]);span=max(float(np.ptp(base,axis=0).max()),1e-12)
+    result=np.array([positions[i] for i in ids],dtype=float);span=max(float(np.ptp(base,axis=0).max()),1e-12)
     def area(p):
         ab=p[tri[:,1]]-p[tri[:,0]];ac=p[tri[:,2]]-p[tri[:,0]]
         return ab[:,0]*ac[:,1]-ab[:,1]*ac[:,0]
+    if guided:
+        # Check the float32 coordinates stored by Maya. Interpolating with the
+        # input would break H/V alignment if the guide was initially tilted.
+        before = area(base)
+        after = area(result.astype(np.float32).astype(float))
+        valid = np.abs(before) > span * span * 1e-14
+        if np.isfinite(after).all() and np.all(after[valid] * np.sign(before[valid]) >=
+                                                 np.abs(before[valid]) * 1e-4):
+            return positions
+        # Project inverted corners in the same shared H/V coordinates as the solve.
+        free = np.ones_like(result, dtype=bool)
+        for i in pins:
+            free[index[i]] = False
+        if axis is not None:
+            free[:, 1 if axis=='H' else 0] = False
+        shared = []
+        for group in guided:
+            dim = 1 if group['axis']=='H' else 0
+            members = {index[i] for i in group['ids']}
+            for other,indices in shared[:]:
+                if other==dim and members.intersection(indices):
+                    members.update(indices)
+                    shared.remove((other,indices))
+            shared.append((dim,sorted(members)))
+        sign = np.sign(before)
+        floor = np.abs(before) * .15
+        for _ in range(64):
+            bad = valid & (after * sign < floor)
+            if not bad.any() or not np.isfinite(after).all():
+                break
+            corners = tri[bad]
+            a,b,c = result[corners].transpose(1,0,2)
+            grad = np.stack((b-c,c-a,a-b),axis=1)[:,:,::-1] * (1.,-1.)
+            grad *= free[corners]
+            norm = np.sum(grad**2,axis=(1,2))
+            step = (sign[bad]*floor[bad]-after[bad])/np.maximum(norm,span**2*1e-24)
+            delta = np.zeros_like(result)
+            np.add.at(delta,corners,grad*np.clip(step,-.25,.25)[:,None,None])
+            for dim,members in shared:
+                delta[members,dim] = delta[members,dim].mean() if free[members,dim].all() else 0.
+            result += delta
+            after = area(result.astype(np.float32).astype(float))
+            if np.isfinite(after).all() and np.all(after[valid]*sign[valid] >= floor[valid]*.5):
+                if diagnostics is not None:
+                    diagnostics['guided_orientation_repaired'] = True
+                return {i:tuple(result[n]) for n,i in enumerate(ids)}
+        if diagnostics is not None:
+            diagnostics['guided_orientation_rejected'] = True
+        return reference
     before=area(base);sign=1. if float(np.sum(before))>=0 else -1.
     floor=np.minimum(before*sign,span*span*1e-12)
     if np.all(area(result)*sign>=floor-span*span*1e-14):return positions
@@ -174,16 +241,20 @@ def preserve_orientation(positions,reference,faces,diagnostics=None):
     return {i:tuple(base[index[i]]) for i in ids}
 
 
-def safe_boundary_step(positions, reference, faces):
-    """Limit motion that introduces a crossing on a small, simple UV shell."""
-    if not faces or any(len(face) not in (3, 4) for face in faces):
-        return positions
+def _border_edges(faces):
     counts = defaultdict(int)
     for face in faces:
         for a, b in zip(face, face[1:] + face[:1]):
             counts[tuple(sorted((a, b)))] += 1
-    border = [edge for edge, count in counts.items() if count == 1]
-    if not 4 <= len(border) <= 64 or not simple_boundary(border, reference):
+    return [edge for edge, count in counts.items() if count == 1]
+
+
+def safe_boundary_step(positions, reference, faces):
+    """Limit motion that introduces a crossing on a small, simple UV shell."""
+    if not faces or any(len(face) not in (3, 4) for face in faces):
+        return positions
+    border = _border_edges(faces)
+    if not 4 <= len(border) <= (384 if len(positions)<=384 else 64) or not simple_boundary(border, reference):
         return positions
     # Existing folds may need to move through an invalid state to unfold.
     triangles = np.asarray([[reference[i] for i in (face[0], face[j], face[j + 1])]
@@ -206,11 +277,123 @@ def safe_boundary_step(positions, reference, faces):
         accepted = sample
     return accepted
 
-def optimize_surface(view, positions, pins):
-    """Local/global similarity-rotation refinement on small free UV charts."""
-    ids = sorted(positions)
-    if not 4 <= len(ids) <= 96 or any(len(face) not in (3, 4) for face in view.faces):
+def _sparse_surface(tri, inverse, weights, count, passes=96):
+    """Jacobi-preconditioned CG on the free chart, with no dense UV matrix."""
+    gradient = np.concatenate((-inverse.sum(axis=1, keepdims=True), inverse), axis=1)
+    weighted = gradient * weights[:, None, None]
+    blocks = weighted @ gradient.transpose(0, 2, 1)
+    indices = tri.ravel()
+    diagonal = np.bincount(indices, np.diagonal(blocks, axis1=1, axis2=2).ravel(), minlength=count)
+    inv_diag = 1. / np.maximum(diagonal, 1e-30)
+    def solve(delta):
+        correction = np.zeros((count, 2))
+        rhs = weighted @ delta
+        for axis in (0, 1):
+            residual = np.bincount(indices, rhs[:, :, axis].ravel(), minlength=count)
+            # Translation is a null mode. Centering after the solve fixes the gauge.
+            residual -= residual.mean()
+            direction = inv_diag * residual
+            rz = residual @ direction
+            threshold = max(rz * 1e-12, 1e-24)
+            for _ in range(passes):
+                if rz <= threshold:
+                    break
+                values = np.einsum('tij,tj->ti', blocks, direction[tri])
+                product = np.bincount(indices, values.ravel(), minlength=count)
+                denom = direction @ product
+                if denom <= 0.:
+                    break
+                step = rz / denom
+                correction[:, axis] += step * direction
+                residual -= step * product
+                z = inv_diag * residual
+                next_rz = residual @ z
+                direction = z + (next_rz / rz) * direction
+                rz = next_rz
+        return correction
+    return solve
+
+
+def _refine_free(surface, shell, positions, steps):
+    """Refine a valid free chart directly on Maya's world-space triangulation."""
+    ids = sorted(shell)
+    rows = surface.by_shell[surface.mesh.shell_ids[ids[0]]]
+    if not rows or not surface.valid[rows].all():
+        return None
+    triangles = surface.triangles[rows]
+    border = _border_edges(triangles.tolist())
+    if not border or not simple_boundary(border, positions):
+        return None
+    tri = np.searchsorted(ids, triangles)
+    uv = np.array([positions[i] for i in ids])
+    area = surface.area[rows]
+    weights = area / area.sum()
+
+    def edges(p):
+        return (p[tri[:, 1:]] - p[tri[:, :1]]).transpose(0, 2, 1)
+
+    total = np.linalg.det(edges(uv)).sum()
+    if not np.isfinite(total) or abs(total) < 1e-30:
+        return None
+    inv = np.zeros((len(rows), 2, 2))
+    inv[:, 0, 0] = 1. / surface.length[rows]
+    inv[:, 1, 1] = np.sign(total) / surface.height[rows]
+    inv[:, 0, 1] = -surface.x[rows] * inv[:, 0, 0] * inv[:, 1, 1]
+    inv /= np.sqrt(abs(total) / (2 * area.sum()))
+
+    def evaluate(p):
+        jac = edges(p) @ inv
+        det = np.linalg.det(jac)
+        if not np.all(det > 1e-8):
+            return np.inf, None
+        norm = np.sum(jac * jac, axis=(1, 2))
+        # The quadratic penalty protects narrow triangles from large local shear.
+        shear = norm / det - 2.
+        energy = norm * (1. + det**-2) + 2.*shear + 16.*shear**2
+        return weights @ energy, jac
+
+    value, jac = evaluate(uv)
+    if not np.isfinite(value):
+        return None
+    if value <= 4.000001:
         return positions
+    solve = _sparse_surface(tri, inv, weights, len(ids), passes=48)
+    center = uv.mean(axis=0)
+    for iteration in range(steps):
+        det = np.linalg.det(jac)[:, None, None]
+        norm = np.sum(jac * jac, axis=(1, 2))[:, None, None]
+        trans = np.linalg.inv(jac).transpose(0, 2, 1)
+        grad = jac * (1. + det**-2) - trans * norm / det**2
+        grad += (2. + 32.*(norm/det - 2.)) * (jac - .5*norm*trans) / det
+        delta = solve(-grad.transpose(0, 2, 1))
+        for k in range(12):
+            candidate = uv + delta * (2.**-k / 12.)
+            signed = np.linalg.det(edges(candidate)).sum()
+            if signed * total <= 0.:
+                continue
+            candidate = (candidate - candidate.mean(axis=0)) * np.sqrt(total/signed) + center
+            candidate = candidate.astype(np.float32).astype(float)
+            energy, next_jac = evaluate(candidate)
+            if energy < value - 1e-8 and simple_boundary(border, dict(zip(ids, candidate))):
+                uv, jac, value = candidate, next_jac, energy
+                break
+        else:
+            if iteration == 0 and value > 5.:
+                return None
+            break
+    return dict(zip(ids, map(tuple, uv)))
+
+
+def optimize_surface(view, positions, pins, reference=None):
+    """Local/global similarity-rotation refinement on UV charts."""
+    ids = sorted(positions)
+    if len(ids) < 4 or (pins and len(ids)>96) or any(len(face) not in (3, 4) for face in view.faces):
+        return positions
+    sparse = len(ids) > 384
+    if sparse:
+        border = _border_edges(view.faces)
+        if not border or not simple_boundary(border, positions):
+            return positions
     index = {uv: i for i, uv in enumerate(ids)}
     points = np.asarray([positions[uv] for uv in ids], dtype=float)
     triangles, bases, weights = [], [], []
@@ -252,27 +435,42 @@ def optimize_surface(view, positions, pins):
         return float(weights @ (norm * (1. + determinant ** -2))), jac
 
     initial_energy, jac = evaluate(points)
+    if reference is not None and not pins:
+        # Compare shapes at equal area so shrinkage cannot win the seed choice.
+        source = np.asarray([reference[i] for i in ids], dtype=float)
+        source_area = np.linalg.det(edges(source)).sum() * winding
+        if source_area > 0.:
+            scale = np.sqrt(area / source_area)
+            value, source_jac = evaluate((source - source.mean(axis=0)) * scale)
+            if (np.isfinite(value) and value <= initial_energy and
+                    (not sparse or simple_boundary(border, reference))):
+                positions, points, area = reference, source, source_area
+                initial_energy, jac = value, source_jac
+                inverse *= scale
     if not np.isfinite(initial_energy) or initial_energy <= 4.000001:
         return positions
     # The weighted gradient normal matrix has the cotangent Laplacian form.
-    operator = np.zeros((len(tri), 2, len(ids)))
-    rows = np.arange(len(tri))
-    operator[rows, :, tri[:, 0]] = -inverse.sum(axis=1)
-    operator[rows, :, tri[:, 1]] = inverse[:, 0, :]
-    operator[rows, :, tri[:, 2]] = inverse[:, 1, :]
-    operator = operator.reshape(-1, len(ids))
-    weight = np.repeat(np.sqrt(weights), 2)
-    operator *= weight[:, None]
-    fixed = sorted(index[uv] for uv in pins) or [0]
-    free = [i for i in range(len(ids)) if i not in fixed]
-    if not free:
-        return positions
-    free_operator = operator[:, free]
-    fixed_rhs = operator[:, fixed] @ points[fixed]
-    try:
-        projection = np.linalg.solve(free_operator.T @ free_operator, free_operator.T)
-    except np.linalg.LinAlgError:
-        return positions
+    if sparse:
+        solve = _sparse_surface(tri, inverse, weights, len(ids))
+    else:
+        operator = np.zeros((len(tri), 2, len(ids)))
+        rows = np.arange(len(tri))
+        operator[rows, :, tri[:, 0]] = -inverse.sum(axis=1)
+        operator[rows, :, tri[:, 1]] = inverse[:, 0, :]
+        operator[rows, :, tri[:, 2]] = inverse[:, 1, :]
+        operator = operator.reshape(-1, len(ids))
+        weight = np.repeat(np.sqrt(weights), 2)
+        operator *= weight[:, None]
+        fixed = sorted(index[uv] for uv in pins) or [0]
+        free = [i for i in range(len(ids)) if i not in fixed]
+        if not free:
+            return positions
+        free_operator = operator[:, free]
+        fixed_rhs = operator[:, fixed] @ points[fixed]
+        try:
+            projection = np.linalg.solve(free_operator.T @ free_operator, free_operator.T)
+        except np.linalg.LinAlgError:
+            return positions
 
     energy = initial_energy
     current = points.copy()
@@ -282,8 +480,11 @@ def optimize_surface(view, positions, pins):
         length = np.hypot(t, r)
         blend = .5 + .5 / np.maximum(length, 1e-12)
         local = np.stack((t, r, -r, t), axis=1).reshape(-1, 2) * np.repeat(blend, 2)[:, None]
-        target = current.copy()
-        target[free] = projection @ (local * weight[:, None] - fixed_rhs)
+        if sparse:
+            target = current + solve(local.reshape(-1, 2, 2) - jac.transpose(0, 2, 1))
+        else:
+            target = current.copy()
+            target[free] = projection @ (local * weight[:, None] - fixed_rhs)
         for fraction in (1., .5, .25, .125):
             candidate = current + fraction * (target - current)
             if not pins:
@@ -302,6 +503,8 @@ def optimize_surface(view, positions, pins):
     if energy >= initial_energy:
         return positions
     result = {uv: tuple(current[i]) for i, uv in enumerate(ids)}
+    if sparse and not simple_boundary(border, result):
+        return positions
     # Keep the original candidate if geometric feasibility limits the polish.
     return result if safe_boundary_step(result, positions, view.faces) is result else positions
 
@@ -325,8 +528,48 @@ def shell_views(mesh,jobs):
         yield job,view
 
 
+def _ring_seed(faces, lengths):
+    """Open a collapsed single row of quads into an annulus without cutting a seam."""
+    from uv_straight import _auto_paths
+    counts = defaultdict(int)
+    for face in faces:
+        if len(set(face)) != 4 or len(face) != 4:
+            return None
+        for a,b in zip(face, face[1:]+face[:1]):
+            counts[tuple(sorted((a,b)))] += 1
+    try:
+        paths = _auto_paths({pair for pair,n in counts.items() if n==1})
+    except ValueError:
+        return None
+    if len(paths)!=2 or not all(closed and len(path)==len(faces)+1 for path,closed in paths):
+        return None
+    across = {}
+    for (a,b), count in counts.items():
+        if count == 1:
+            continue
+        if count != 2 or a in across or b in across:
+            return None
+        across[a], across[b] = b, a
+    def length(a,b):
+        return lengths.get(tuple(sorted((a,b))), 0.)
+    # Place the shorter contour inside, regardless of the UV numbering.
+    loop, outer = sorted((path[:-1] for path,_ in paths),
+                         key=lambda ids: sum(length(a,b) for a,b in zip(ids,ids[1:]+ids[:1])))
+    other = [across.get(i) for i in loop]
+    if set(other)!=set(outer) or len(across)!=2*len(loop):
+        return None
+    widths = [length(a,b) for a,b in zip(loop,other)]
+    steps = [length(a,b) for a,b in zip(loop,loop[1:]+loop[:1])]
+    if min(widths+steps)<=0:
+        return None
+    angles = np.cumsum([0.]+steps[:-1])*(2*np.pi/sum(steps))
+    unit = np.column_stack((np.cos(angles),np.sin(angles)))
+    inner = sum(steps)/(sum(steps)+2*np.pi*np.mean(widths))
+    return dict(zip(loop+other, np.vstack((unit*inner,unit))*.5))
+
+
 def recover_folded_shells(mesh, jobs):
-    """Rebuild free UV disks whose starting coordinates are folded or collapsed."""
+    """Rebuild free UV disks and collapsed quad rings."""
     free = {mesh.shell_ids[min(job[1])]: job for job in jobs if not job[2] and not job[3]}
     if not free:
         return {}
@@ -352,13 +595,25 @@ def recover_folded_shells(mesh, jobs):
 
     from uv_straight_unwrap import Surface
     surface = Surface(mesh, shell_ids=folded)
+    rings = defaultdict(list)
+    if folded - surface.disks:
+        for face in mesh.faces:
+            owner = mesh.shell_ids[face[0]]
+            if owner in folded and owner not in surface.disks:
+                rings[owner].append(face)
     recovered = {}
-    for owner in sorted(folded & surface.disks):
+    for owner in sorted(folded):
         shell, original = free[owner][1], free[owner][5]
-        if not surface.quality(shell, original)[0]:
+        invalid = surface.quality(shell, original)[0]
+        if not invalid:
             continue
-        seed = surface.seed(shell)
-        if seed is None or surface.quality(shell, seed)[0]:
+        if owner in surface.disks:
+            seed = surface.seed(shell)
+        elif len(shell)<=384 and invalid==len(surface.by_shell[owner]):
+            seed = _ring_seed(rings[owner], surface.metric_edges[owner])
+        else:
+            continue
+        if seed is None or seed.keys()!=shell or surface.quality(shell, seed)[0]:
             continue
         ids = sorted(shell)
         old = np.asarray([original[i] for i in ids])
@@ -392,7 +647,7 @@ def recover_folded_shells(mesh, jobs):
             for edge in ((a,b), (b,c), (c,a)):
                 edges[tuple(sorted(edge))] += 1
         border = [edge for edge, count in edges.items() if count == 1]
-        if not simple_boundary(border, aligned):
+        if not border or not simple_boundary(border, aligned):
             continue
         refined = surface.refine(shell, aligned)
         candidates = [aligned]
@@ -462,10 +717,13 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
             frozen=1-uv._axis(axis)
             result={i:tuple(job[5][i][d] if d==frozen else p[d] for d in (0,1)) for i,p in result.items()}
         if final and axis is None and not job[2]:
-            optimized = optimize_surface(view, result, job[3])
+            optimized = optimize_surface(view, result, job[3], job[5])
             if optimized is not result:
                 view.solve_stats['surface_optimized'] = True
                 result = optimized
+        if job[2]:
+            result = preserve_orientation(result, job[5], view.faces, view.solve_stats,
+                                          guided=job[2], pins=job[3], axis=axis)
         if final and not job[2] and result != job[5]:
             guarded = safe_boundary_step(result, job[5], view.faces)
             if guarded is not result:
@@ -533,6 +791,23 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
                 for result in repairs.values():
                     recovered[name].update(result)
                     last_run['stages'].append(dict(backend='CPU', uvs=len(result), recovered_fold=True))
+            free = [job for job in grouped[name] if not job[2] and not job[3] and len(job[1]) > 96]
+            if free:
+                from uv_straight_unwrap import Surface
+                mesh = initial_meshes[name]
+                surface = Surface(mesh, shell_ids={mesh.shell_ids[min(job[1])] for job in free})
+                done = set()
+                for job in free:
+                    shell = job[1]
+                    result = _refine_free(surface, shell, job[5], min(max(1, int(iterations)), 16 if relax_bridge else 12))
+                    if result is not None:
+                        recovered[name].update(result)
+                        done.add(min(shell))
+                        last_run['stages'].append(dict(backend='CPU', uvs=len(shell), free_surface=True))
+                grouped[name] = [job for job in grouped[name] if min(job[1]) not in done]
+    if recovered and not any(grouped.values()):
+        write_batch(stacks.expand([(initial_meshes[name], recovered[name]) for name in grouped]))
+        return
     if relax_bridge:
         first_iterations=min(100,max(20,int(iterations)//3))
         plans=calculate_batch([(initial_meshes[name],jobs) for name,jobs in grouped.items()],first_iterations)
@@ -544,7 +819,8 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
             for job in grouped[mesh.name]:
                 needed=True
                 try:
-                    if set(job[3])==job[1]:needed=False
+                    # Maya's native Relax does not enforce the custom H/V guides.
+                    if job[2] or set(job[3])==job[1]:needed=False
                     elif not job[2] and bridge_errors.get((mesh.name,min(job[1])),float('inf'))<=.015:
                         needed=needs_native_bridge(bridge_views[(mesh.name,min(job[1]))],job,positions)
                 except (ValueError,RuntimeError,np.linalg.LinAlgError):needed=True

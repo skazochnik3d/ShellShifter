@@ -13,10 +13,250 @@ PALETTE = ((.25,.72,.93),(.95,.55,.23),(.43,.81,.48),(.76,.49,.91),(.95,.78,.27)
 DEFAULT_DENSITY=500.
 _snapshot_state=None
 _snapshot_groups=()
+_pending_slots={}
+
+
+def tile_cell(slot):
+    """Lower-left UV corner of a group's quarter; a slot is that corner in half tiles."""
+    return slot[0]/2,slot[1]/2
+
+
+def slot_at(u,v):
+    if not (math.isfinite(u) and math.isfinite(v)):return None
+    return math.floor(u*2),math.floor(v*2)
+
+
+def _default_slot(index):
+    """Four quarters per tile, from the tile under 1001 to the right, nine tiles per row, then down."""
+    tile,quarter=divmod(index,4)
+    return tile%9*2+quarter%2,-2-tile//9*2+(quarter<2)
+
+
+def _saved_slot(group):
+    slot=group.get('slot',_pending_slots.get(group['id']))
+    if isinstance(slot,int):
+        # Scenes saved on 2026-12-17 number the quarters from 1002 to the right and up.
+        tile,quarter=divmod(slot,4)
+        return 2+tile%9*2+quarter%2,tile//9*2+(quarter<2)
+    return None if slot is None else tuple(slot)
+
+
+def shell_centers(fn,uv_set):
+    """Shell ID per UV and the bounding-box center of every shell."""
+    from uv_straight_deps import np
+    u,v=fn.getUVs(uv_set);count,ids=fn.getUvShellsIds(uv_set)
+    points=np.array((u,v),dtype=float).T.reshape(-1,2);ids=np.array(ids,dtype=int)
+    low=np.full((count,2),np.inf);high=np.full((count,2),-np.inf);used=ids>=0
+    np.minimum.at(low,ids[used],points[used]);np.maximum.at(high,ids[used],points[used])
+    with np.errstate(invalid='ignore'):return ids,(low+high)/2
+
+
+def _occupied_slots(groups):
+    from uv_straight_qt_native import selected_mesh_shapes
+    meshes={path.fullPathName():path for group in groups for path,member in paths(group)}
+    meshes.update((path.fullPathName(),path) for path,visible in selected_mesh_shapes(with_paths=True)[1] if visible)
+    result=set()
+    for path in meshes.values():
+        fn=om.MFnMesh(path)
+        if fn.numUVs(fn.currentUVSetName()):
+            result.update(slot_at(*center) for center in shell_centers(fn,fn.currentUVSetName())[1].tolist())
+    return result-{None}
+
+
+def tile_slots(groups):
+    """Tile quarter of every Texel Group. Only the user moves it; new groups take the first free one."""
+    result={};missing=[];used=set()
+    for group in sorted((g for g in groups if g['kind']=='texel'),key=lambda g:'slot' not in g):
+        slot=_saved_slot(group)
+        if slot is None or slot in used:missing.append(group)
+        else:result[group['id']]=slot;used.add(slot)
+    if missing:
+        tile=lambda slot:(slot[0]//2,slot[1]//2)
+        shells=_occupied_slots(groups);shell_tiles=set(map(tile,shells))
+        for group in missing:
+            index=0
+            while True:
+                slot=_default_slot(index);index+=1
+                # A tile without groups must be fully empty, so tiles in use by shells are skipped.
+                if slot not in used and not (slot in shells if tile(slot) in set(map(tile,used)) else tile(slot) in shell_tiles):break
+            result[group['id']]=_pending_slots[group['id']]=slot;used.add(slot)
+    return result
+
+
+def tile_conflict(slots,ids,step):
+    """'1001' or the ID of the group standing where `ids` would land; '' when the place is free."""
+    others={slot:group_id for group_id,slot in slots.items() if group_id not in ids}
+    for group_id in ids:
+        target=slots[group_id][0]+step[0],slots[group_id][1]+step[1]
+        if target[0] in (0,1) and target[1] in (0,1):return '1001'
+        if target in others:return others[target]
+    return ''
+
+
+def tile_shells(groups,ids,fresh=None):
+    """Shells lying in their own group's square: (path, UV set, UV IDs) by group.
+    `fresh` {(mesh UUID, UV set): faces} adds just-dropped shells wherever they lie."""
+    from uv_straight_deps import np
+    from types import SimpleNamespace
+    slots=tile_slots(groups);meshes={};result={}
+    for group in groups:
+        if group['id'] not in ids:continue
+        for path,member in paths(group):
+            fn=om.MFnMesh(path);uv_set=member['uv_set']
+            if fn.currentUVSetName()!=uv_set:continue
+            key=om.MObjectHandle(path.node()).hashCode()
+            if key not in meshes:
+                shell_ids,centers=shell_centers(fn,uv_set)
+                meshes[key]=shell_ids,centers,face_shells(SimpleNamespace(fn=fn,uv_set=uv_set,shell_ids=shell_ids))
+            shell_ids,centers,shells=meshes[key];faces=set(member['faces'])
+            extra=(fresh or {}).get((fn.uuid().asString(),uv_set),set())
+            owners=[shell for shell,owned in shells.items() if owned<=faces and (owned<=extra or slot_at(*centers[shell].tolist())==slots[group['id']])]
+            if owners:result.setdefault(group['id'],{})[key]=(path,uv_set,np.flatnonzero(np.isin(shell_ids,owners)).tolist())
+    return {group_id:list(found.values()) for group_id,found in result.items()}
+
+
+def _free_rects(boxes,scale,extent,gap):
+    """MaxRects, best short side fit, no rotation: each box padded by `gap` takes the free
+    rectangle it fits most tightly, so small shells fill the space beside large ones.
+    Returns {index: (x, y)} or None when a box does not fit."""
+    free=[(0.,0.)+tuple(extent)];placed={}
+    for i in sorted(range(len(boxes)),key=lambda i:(-max(boxes[i]),-boxes[i][0]*boxes[i][1],i)):
+        w,h=boxes[i][0]*scale+gap,boxes[i][1]*scale+gap;best=None
+        for x,y,fw,fh in free:
+            if w<=fw+1e-12 and h<=fh+1e-12:
+                key=(min(fw-w,fh-h),max(fw-w,fh-h),y,x)
+                if best is None or key<best[0]:best=(key,x,y)
+        if best is None:return None
+        _,x,y=best;placed[i]=(x,y);split=[];kept=[]
+        for fx,fy,fw,fh in free:
+            if x>=fx+fw or x+w<=fx or y>=fy+fh or y+h<=fy:kept.append((fx,fy,fw,fh));continue
+            if x>fx:split.append((fx,fy,x-fx,fh))
+            if x+w<fx+fw:split.append((x+w,fy,fx+fw-x-w,fh))
+            if y>fy:split.append((fx,fy,fw,y-fy))
+            if y+h<fy+fh:split.append((fx,y+h,fw,fy+fh-y-h))
+        # Untouched rectangles were already maximal. Only new fragments can be contained.
+        free=kept
+        for k,a in enumerate(split):
+            ax,ay,aw,ah=a
+            if any(bx<=ax and by<=ay and bx+bw>=ax+aw and by+bh>=ay+ah
+                   for bx,by,bw,bh in kept):
+                continue
+            if any(j!=k and (a!=b or j<k) and b[0]<=ax and b[1]<=ay
+                   and b[0]+b[2]>=ax+aw and b[1]+b[3]>=ay+ah for j,b in enumerate(split)):
+                continue
+            free.append(a)
+    return placed
+
+
+def rect_layout(boxes,gap,margin,area):
+    """Fit without rotation. Keep mouse release fast on large groups."""
+    from uv_straight_pack import layout_boxes
+    from uv_straight_pack_area import scale_limit
+    rows=layout_boxes(boxes,gap,margin,target_size=area)
+    if not boxes:return rows
+    if len(boxes)>64:
+        # Try columns too. Swapping both axes back leaves every shell unrotated.
+        scale,columns=layout_boxes([(h,w) for w,h in boxes],gap,margin,target_size=area[::-1])
+        if scale>rows[0]:return scale,{i:(y,x) for i,(x,y) in columns.items()}
+        return rows
+    extent=tuple(v-2*margin+gap for v in area)
+    low,high,placed=0.,scale_limit(boxes,area,margin),None
+    best=_free_rects(boxes,high,extent,gap)
+    if best is not None:low,placed=high,best
+    else:
+        for _ in range(18):
+            middle=(low+high)/2;found=_free_rects(boxes,middle,extent,gap)
+            if found is None:high=middle
+            else:low,placed=middle,found
+    if placed is None or rows[0]>low:return rows
+    return low,{i:(x+margin,y+margin) for i,(x,y) in placed.items()}
+
+
+def pack_tile(group_id,resolution,fresh=None,stacks=True):
+    """The group's shells in its square: packed tightly by free rectangles with small gaps, no rotation, all scaled by one
+    factor preserving relative UV sizes, independent of group density and map resolution.
+    With `stacks`, overlapping shells move as one unit with one shared factor, as UV Stacks in Packing;
+    just-dropped shells (`fresh`, see tile_shells) never stack with the shells already in the square."""
+    from uv_straight_deps import np
+    from types import SimpleNamespace
+    from uv_straight_pack_commit import commit
+    from uv_straight_pack_stacks import overlap_groups,matched_groups
+    groups=snapshot();slots=tile_slots(groups);group=next(g for g in groups if g['id']==group_id)
+    shells=[]
+    for path,uv_set,uv_ids in tile_shells(groups,{group_id},fresh).get(group_id,()):
+        fn=om.MFnMesh(path);_,shell_ids=fn.getUvShellsIds(uv_set);shell_ids=np.array(shell_ids,dtype=int)
+        points=np.array(fn.getUVs(uv_set),dtype=float).T
+        mesh=dict(handle=om.MObjectHandle(fn.object()),uv_set=uv_set,before=points.T.tolist(),after=points.copy(),ids=list(uv_ids),shells=0)
+        extra=(fresh or {}).get((fn.uuid().asString(),uv_set),set())
+        new={shell for shell,faces in face_shells(SimpleNamespace(fn=fn,uv_set=uv_set,shell_ids=shell_ids)).items() if faces<=extra}
+        if stacks:
+            counts,assigned=(np.array(a,dtype=int) for a in fn.getAssignedUVs(uv_set))
+            counts=counts[counts>0];end=np.repeat(np.cumsum(counts),counts);start=end-np.repeat(counts,counts)
+            index=np.arange(len(assigned));fan=(index>start)&(index+1<end)
+            triangles=np.stack((assigned[start[fan]],assigned[index[fan]],assigned[index[fan]+1]),axis=1)
+        for owner in np.unique(shell_ids[uv_ids]).tolist():
+            ids=np.flatnonzero(shell_ids==owner);low,high=points[ids].min(axis=0),points[ids].max(axis=0)
+            surface=points[triangles[shell_ids[triangles[:,0]]==owner]] if stacks else None
+            shells.append((mesh,ids,low,high,owner in new,surface));mesh['shells']+=1
+    if not shells:return 0
+    units=[[i] for i in range(len(shells))]
+    if stacks:
+        units=[]
+        for new in (False,True):
+            scope=[i for i,shell in enumerate(shells) if shell[4]==new]
+            surfaces=[shells[i][5] for i in scope]
+            units+=[[scope[i] for i in found] for found in matched_groups(surfaces,overlap_groups(surfaces))]
+    lows=[np.min([shells[i][2] for i in unit],axis=0) for unit in units];highs=[np.max([shells[i][3] for i in unit],axis=0) for unit in units]
+    sizes=[np.maximum(high-low,1e-6) for low,high in zip(lows,highs)]
+    # The gaps keep every shell readable; the top band stays free for the name strip.
+    gap=margin=.005;area=(.5,.45);boxes=[tuple(size.tolist()) for size in sizes]
+    scale,placed=rect_layout(boxes,gap,margin,area)
+    origin=np.array(tile_cell(slots[group_id]))
+    for index,unit in enumerate(units):
+        for i in unit:
+            mesh,ids=shells[i][:2]
+            mesh['after'][ids]=(mesh['after'][ids]-lows[index])*scale+origin+placed[index]
+    entries=list({id(shell[0]):shell[0] for shell in shells}.values())
+    for entry in entries:entry['after']=entry['after'].T.tolist()
+    commit(entries)
+    return len(shells)
+
+
+def move_tiles(ids,step):
+    """Move squares by half tiles together with their own shells inside; one Undo step."""
+    import uv_straight as uv
+    from uv_straight_pack_commit import commit
+    groups=read();slots=tile_slots(groups)
+    if tile_conflict(slots,ids,step):raise ValueError('This place is already taken.')
+    offset=step[0]/2,step[1]/2;entries={}
+    for found in tile_shells(groups,ids).values():
+        for path,uv_set,uv_ids in found:
+            fn=om.MFnMesh(path);key=om.MObjectHandle(path.node()).hashCode()
+            if key not in entries:
+                before=[list(axis) for axis in fn.getUVs(uv_set)]
+                entries[key]=dict(handle=om.MObjectHandle(fn.object()),uv_set=uv_set,before=before,
+                                  after=[list(axis) for axis in before],ids=[],shells=1,offset=offset)
+            entry=entries[key];entry['ids'].extend(uv_ids)
+            for axis in (0,1):
+                for index in uv_ids:entry['after'][axis][index]+=offset[axis]
+    for item in groups:
+        if item['id'] in slots:
+            a,b=slots[item['id']];item['slot']=[a+step[0],b+step[1]] if item['id'] in ids else [a,b]
+    with uv._undo('ShellShifter Move Group Tiles'):
+        if entries:commit(list(entries.values()))
+        for node in dict.fromkeys(g['_node'] for g in groups):
+            _save([g for g in groups if g['_node']==node],node)
 
 
 def _nodes():
-    return sorted(cmds.ls('*.'+ATTR,objectsOnly=True,long=True) or [])
+    # Polled by timers: a scene-wide cmds.ls is slow and suspected in timer crashes.
+    # kAffect is the 'network' type; namespaced groups stay excluded, as with '*.'.
+    names=[];iterator=om.MItDependencyNodes(om.MFn.kAffect)
+    while not iterator.isDone():
+        node=om.MFnDependencyNode(iterator.thisNode())
+        if node.hasAttribute(ATTR) and ':' not in node.name():names.append(node.name())
+        iterator.next()
+    return sorted(names)
 
 
 def read():
@@ -44,6 +284,12 @@ def snapshot(state=None):
                 item.setdefault('mode','relative')
                 item['strength']=1. if item['mode']=='absolute' else .85
             item.setdefault('visible',True);item['_node']=node;groups.append(item)
+    # Texel Groups spread evenly over the density gradient by rank, not by value.
+    from uv_straight_texel import gradient
+    ranked=sorted((g for g in groups if g['kind']=='texel'),key=lambda g:(g['density'],g['name']))
+    for index,group in enumerate(ranked):
+        if not group.get('custom_color'):
+            group['color']=list(gradient(index/(len(ranked)-1) if len(ranked)>1 else .5))
     _snapshot_state=state;_snapshot_groups=tuple(groups)
     return _snapshot_groups
 
@@ -146,6 +392,7 @@ def update(group_id,**changes):
     if 'visible' in changes:changes['visible']=bool(changes['visible'])
     if 'color' in changes and (len(changes['color'])!=3 or any(not math.isfinite(c) or not 0<=c<=1 for c in changes['color'])):
         raise ValueError('Invalid group color.')
+    if 'color' in changes:changes['custom_color']=True  # A picked color stops automatic coloring.
     changes={key:value for key,value in changes.items() if group.get(key)!=value}
     if not changes:return
     groups=[g for g in read() if g['_node']==group['_node']]
@@ -186,6 +433,9 @@ def assign(group_id,members=None,remove=False,undo=True):
                     existing['faces']=sorted(set(existing['faces'])|set(member['faces']))
         # Remove only affects the chosen group; Add transfers membership within this type.
         if not remove or item['id']==group_id:item['members']=updated
+    slots=tile_slots(groups)
+    for item in groups:
+        if item['id'] in slots:item['slot']=slots[item['id']]
     with uv._undo('ShellShifter Assign UV Group') if undo else nullcontext():
         for node in dict.fromkeys(g['_node'] for g in groups):
             _save([g for g in groups if g['_node']==node],node)

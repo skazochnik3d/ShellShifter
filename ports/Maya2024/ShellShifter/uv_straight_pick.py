@@ -366,6 +366,11 @@ class PickerSession(QtCore.QObject):
             pairs = segment_range(mesh, range_axis, first, pair, axes=axes)
             changed = (uv.pin_uv_segments(mesh, pairs, pin_axis,replace_axis=bool(manual_axis)) if add else
                        uv.unpin_uv_segments(mesh, pairs, pin_axis))
+            if add:
+                # The overlay shows the guide, while Relax reads Maya's UV selection.
+                import maya.cmds as cmds
+                ids = {uv_id for edge in pairs for uv_id in edge}
+                cmds.select(mesh.components(ids), replace=True)
             action = 'Added' if add else 'Removed'
             self.feedback.setText('{} {} {} segments from the saved start.'.format(
                 action, len(pairs), pin_axis))

@@ -55,6 +55,11 @@ def union_area(triangles,grid=4096,target_size=(1.,1.),check=None):
     points=np.asarray(triangles,dtype=np.float64).reshape(-1,3,2)
     if not len(points):return 0.
     if not np.isfinite(points).all():raise ValueError('Invalid UV area coordinates.')
+    import uv_straight_pack_native as native
+    if native.available():
+        if check is not None:check()
+        try:return native.union_area(points,grid,target_size)
+        except native.NativeError:pass
     width,height=target_size
     # Exact duplicate faces are common in stacked UVs. Canonicalize vertex
     # order without quantizing or merging slightly different coordinates.

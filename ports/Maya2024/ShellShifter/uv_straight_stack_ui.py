@@ -45,6 +45,7 @@ class MatchTask(QtCore.QRunnable):
 
 class StackController(QtCore.QObject):
     TITLE='Stack Shells'
+    CAPTION='Stack'
     PRESERVE_PLACEMENT=False
 
     def __init__(self,window,layout,button_layout=None):
@@ -53,7 +54,7 @@ class StackController(QtCore.QObject):
         self.signals=Signals(self)
         self.signals.progress.connect(self.progress,QtCore.Qt.QueuedConnection)
         self.signals.finished.connect(self.finished,QtCore.Qt.QueuedConnection)
-        self.button=ActionButton(self.TITLE,'stack')
+        self.button=ActionButton(self.CAPTION,'stack')
         self.button.setObjectName('stackSimilarShells')
         self.button.setToolTip('Stack selected shells with matching topology and similar geometry.\nThe least distorted shell is the reference for the UV alignment.\nOnly current UV sets change. Click again to stop the search.')
         self.button.setFixedHeight(28)
@@ -78,7 +79,7 @@ class StackController(QtCore.QObject):
         if self.ticket is not None:
             self.ticket.cancelled.set()
         self.ticket,self.prepared=None,None
-        try:self.button.setText(self.TITLE)
+        try:self.button.setText(self.CAPTION)
         except RuntimeError:pass
 
     def start_or_cancel(self):
@@ -89,7 +90,7 @@ class StackController(QtCore.QObject):
             self.prepared=self.prepare()
             if self.prepared is None:return
             self.ticket=Ticket(self.prepared['records'],self.signals,self.prepared.get('sources'))
-            self.button.setText('Stop Stacking')
+            self.button.setText('Stop')
             self.status.setText('Matching {} selected shells…'.format(len(self.ticket.records)))
             QtCore.QThreadPool.globalInstance().start(MatchTask(self.ticket))
         except Exception as error:
@@ -107,7 +108,7 @@ class StackController(QtCore.QObject):
             return
         prepared=self.prepared
         self.ticket,self.prepared=None,None
-        self.button.setText(self.TITLE)
+        self.button.setText(self.CAPTION)
         try:
             if ticket.error:raise ValueError(ticket.error)
             if ticket.plan is None:raise ValueError('Stacking did not finish.')

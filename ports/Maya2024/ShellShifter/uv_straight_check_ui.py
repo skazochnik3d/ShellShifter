@@ -17,21 +17,96 @@ class ResultLabel(QtWidgets.QLabel):
     def __init__(self):
         super().__init__()
         self.setWordWrap(True)
+        # Fixed-height palette cards size from sizeHint and measure height-for-width at their
+        # preferred width, not the real one; report the wrapped height through sizeHint instead.
         self.hide()
 
+    def hasHeightForWidth(self):
+        return False
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self.isVisible() and self.width() > 0:
+            hint.setHeight(self.heightForWidth(self.width()))
+        return hint
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.updateGeometry()
+            reveal = getattr(self, 'palette_reveal', None)
+            if reveal is not None:
+                QtCore.QTimer.singleShot(0, reveal.resize_popup)
+
     def setText(self, text):
-        super().setText(text)
-        self.setVisible(bool(text))
+        import uv_straight_language as language
+        language.show_message(self, text)
+        reveal = getattr(self, 'palette_reveal', None)
+        if reveal is None:
+            self.setVisible(bool(text))
+        else:
+            reveal.set_open(bool(text))
+
+
+def frame_hard_edges(camera, path, loop):
+    """Fit the selected loop; turn a perspective camera only if the mesh hides most of it."""
+    # One lone edge needs some surroundings to be recognizable.
+    fit = .6 if len(loop) > 1 else .3
+    view = om.MFnCamera(om.MSelectionList().add(camera).getDagPath(0).extendToShape())
+    transform = view.getPath().transform()
+    transform = om.MFnDagNode(transform).fullPathName()
+    if not view.isOrtho() and cmds.getAttr(transform+'.rotate', settable=True):
+        space = om.MSpace.kWorld
+        fn = om.MFnMesh(path)
+        grid = fn.autoUniformGridParams()
+        bounds, probes, facing = om.MBoundingBox(), [], om.MVector()
+        for issue in loop:
+            ends = [fn.getPoint(vertex, space) for vertex in issue.vertices]
+            for point in ends:
+                bounds.expand(point)
+            length = ends[0].distanceTo(ends[1])
+            outward = om.MVector()
+            for face in issue.faces:
+                outward += fn.getPolygonNormal(face, space)
+            outward.normalize()
+            facing += outward*length
+            # Start just off the surface so the edge's own faces do not block the ray.
+            probes.append(ends[0]+(ends[1]-ends[0])*.5+outward*(length*.01))
+        center = bounds.center
+        radius = om.MVector(bounds.max-bounds.min).length()*.5
+        distance = radius*2/fit
+
+        def visible(direction):
+            eye = center+direction*distance
+            # shortcut: only the loop's own mesh counts as an obstacle, test the other
+            # visible meshes too if separate parts often cover the loops.
+            hits = (fn.anyIntersection(om.MFloatPoint(point), om.MFloatVector(eye-point), space,
+                                       1., False, accelParams=grid) for point in probes)
+            return sum(not hit or hit[2] < 0 for hit in hits)/len(probes)
+
+        current = -view.viewDirection(space)
+        choices = [current]
+        if facing.length() > radius*.01:
+            facing.normalize()
+            choices += [(facing+current*.5).normal(), facing]
+        best = current if visible(current) >= .5 else max(choices, key=visible)
+        if best is not current:
+            axis = om.MVector(0, 1, 0) if cmds.upAxis(query=True, axis=True) == 'y' else om.MVector(0, 0, 1)
+            up = next(v for v in (axis, -current, view.upDirection(space)) if abs(v*best) < .99)
+            cmds.viewPlace(transform, eyePoint=tuple(center+best*distance)[:3],
+                           lookAt=tuple(center)[:3], upDirection=tuple(up), animate=False)
+    cmds.viewFit(camera, animate=False, fitFactor=fit)
 
 
 class HardEdgeNavigator(QtWidgets.QWidget):
-    """Step through one scan result at a time in the 3D viewport."""
+    """Step through one loop of found edges at a time in the 3D viewport."""
     def __init__(self):
         super().__init__()
         self.setObjectName('hardEdgeNavigation')
-        self.edges = []
+        self.loops = []
         self.index = -1
-        self.status = QtWidgets.QLabel(alignment=QtCore.Qt.AlignCenter)
+        self.status = ResultLabel()
+        self.status.setAlignment(QtCore.Qt.AlignCenter)
         row = QtWidgets.QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
@@ -42,8 +117,8 @@ class HardEdgeNavigator(QtWidgets.QWidget):
             'QToolButton:disabled { background:#414141; color:#888888; }')
         self.arrows = []
         for direction, arrow, hint in (
-                (-1, QtCore.Qt.LeftArrow, 'Focus the previous hard edge without a UV cut.'),
-                (1, QtCore.Qt.RightArrow, 'Focus the next hard edge without a UV cut.')):
+                (-1, QtCore.Qt.LeftArrow, 'Focus the previous hard edge loop without UV cuts.'),
+                (1, QtCore.Qt.RightArrow, 'Focus the next hard edge loop without UV cuts.')):
             button = QtWidgets.QToolButton()
             button.setFixedSize(28, 26)
             button.setArrowType(arrow)
@@ -57,47 +132,51 @@ class HardEdgeNavigator(QtWidgets.QWidget):
         self.hide()
 
     def clear(self):
-        self.edges = []
+        self.loops = []
         self.index = -1
         self.hide()
 
-    def load(self, issues):
+    def load(self, loops):
         self.clear()
         meshes = {}
-        for issue in issues:
-            mesh = issue.mesh
+        for loop in loops:
+            mesh = loop[0].mesh
             if mesh.name not in meshes:
                 meshes[mesh.name] = (mesh.fn.getPath(), mesh.fn.numEdges)
-            self.edges.append((*meshes[mesh.name], issue.edge_id))
-        self.step(1)
+            self.loops.append((*meshes[mesh.name], loop))
+        if self.loops:
+            # Start on the whole set the check selected; the arrows go to single loops.
+            self.status.setText('All loops: {}'.format(len(self.loops)))
+            for arrow in self.arrows:
+                arrow.setEnabled(True)
+            self.show()
 
     def step(self, direction):
-        while self.edges:
-            index = (self.index + direction) % len(self.edges)
-            path, edge_count, edge = self.edges[index]
+        while self.loops:
+            # From the overview (index -1) the left arrow goes to the last loop.
+            index = (max(self.index, 0 if direction < 0 else -1) + direction) % len(self.loops)
+            path, edge_count, loop = self.loops[index]
             if not path.isValid() or not path.isVisible() or om.MFnMesh(path).numEdges != edge_count:
-                del self.edges[index]
+                del self.loops[index]
                 self.index = index - 1 if direction > 0 else index
                 continue
             shape = path.fullPathName()
-            component = '{}.e[{}]'.format(shape, edge)
             cmds.selectMode(component=True)
             cmds.selectType(allComponents=False)
             cmds.selectType(polymeshEdge=True)
             cmds.hilite(shape, replace=True)
-            cmds.select(component, replace=True)
+            cmds.select(['{}.e[{}]'.format(shape, issue.edge_id) for issue in loop], replace=True)
             self.index = index
-            self.status.setText('Edge {} / {}'.format(index + 1, len(self.edges)))
+            self.status.setText('Loop {} / {}'.format(index + 1, len(self.loops)))
             for arrow in self.arrows:
-                arrow.setEnabled(len(self.edges) > 1)
+                arrow.setEnabled(len(self.loops) > 1)
             self.show()
             panel = cmds.getPanel(withFocus=True)
             if not panel or cmds.getPanel(typeOf=panel) != 'modelPanel':
                 panel = next((p for p in cmds.getPanel(visiblePanels=True) or []
                               if cmds.getPanel(typeOf=p) == 'modelPanel'), None)
             if panel:
-                cmds.viewFit(cmds.modelPanel(panel, query=True, camera=True),
-                             animate=False, fitFactor=.6)
+                frame_hard_edges(cmds.modelPanel(panel, query=True, camera=True), path, loop)
             return
         self.clear()
 
@@ -163,7 +242,7 @@ class ErrorCheckController(QtCore.QObject):
         self.signals = ScanSignals(self)
         self.signals.progress.connect(self.worker_progress,QtCore.Qt.QueuedConnection)
         self.signals.finished.connect(self.worker_finished,QtCore.Qt.QueuedConnection)
-        self.button = ActionButton('Bad Overlaps','bad_overlaps')
+        self.button = ActionButton('Find Bad Overlaps','bad_overlaps')
         self.button.setObjectName('uvErrorCheckButton')
         self.button.setToolTip(
             f'Find folds within shells and overlapping shells with less than {checks.MATCH_THRESHOLD:.0%} '
@@ -214,7 +293,8 @@ class ErrorCheckController(QtCore.QObject):
         self.results.itemClicked.connect(self.result_clicked)
         self.results.hide()
         analysis_layout.addWidget(self.results)
-        self.detail = QtWidgets.QLabel()
+        from uv_straight_language import MessageLabel
+        self.detail = MessageLabel()
         self.detail.setWordWrap(True)
         self.detail.hide()
         analysis_layout.addWidget(self.detail)
@@ -236,7 +316,7 @@ class ErrorCheckController(QtCore.QObject):
         self.next_shell.setObjectName('uvErrorNextShell')
         self.next_shell.setArrowType(QtCore.Qt.RightArrow)
         self.next_shell.setAccessibleName('Next conflicting pair')
-        self.shell_status = QtWidgets.QLabel()
+        self.shell_status = ResultLabel()
         self.shell_status.setAlignment(QtCore.Qt.AlignCenter)
         navigation_row.addWidget(self.previous_shell)
         navigation_row.addWidget(self.shell_status,1)
@@ -474,7 +554,8 @@ class ErrorCheckController(QtCore.QObject):
                 elif len(group) > 1:
                     label = '{} · {} pairs'.format(
                         'Stack mismatch' if first.kind == 'mismatch' else 'Overlap group', len(group))
-                item = QtWidgets.QListWidgetItem(label + ' · ' + names)
+                import uv_straight_language as language
+                item = QtWidgets.QListWidgetItem(language.message(label) + ' · ' + names)
                 item.setData(QtCore.Qt.UserRole, group)
                 item.setSizeHint(QtCore.QSize(0, row_height))
                 item.setToolTip(label + '\n' + '\n'.join(dict.fromkeys(

@@ -45,22 +45,23 @@ def text_input_widget(widget):
     return False
 
 
-def menu_interaction_active():
-    """Do not mutate Maya menus inside a popup's nested event loop."""
+def menu_interaction_active(palette=None):
+    """Defer native menu actions, including menus opened inside the palette."""
     app = QtWidgets.QApplication.instance()
-    return bool(app is not None and
-                (app.activePopupWidget() is not None or
-                 app.mouseButtons() != QtCore.Qt.NoButton))
+    if app is None:
+        return False
+    popup = app.activePopupWidget()
+    return (popup is not None and popup is not palette) or app.mouseButtons() != QtCore.Qt.NoButton
 
 
-def after_menu_interaction(function):
+def after_menu_interaction(function, *, palette=None, delay=0):
     """Keep destructive UI work out of the native menu selection callback."""
     def when_ready():
-        if menu_interaction_active():
+        if menu_interaction_active(palette):
             QtCore.QTimer.singleShot(50, when_ready)
         else:
             function()
-    QtCore.QTimer.singleShot(0, when_ready)
+    QtCore.QTimer.singleShot(delay, when_ready)
 
 
 def angle():
@@ -398,7 +399,7 @@ class MenuManager(QtCore.QObject):
         item = tools_item(menu)
         if cmds.menu(menu, exists=True) and not cmds.menuItem(item, exists=True):
             cmds.menuItem(item.rsplit('|', 1)[-1], parent=menu, label='ShellShifter',
-                          insertAfter='', command=partial(execute, 'window'))
+                          command=partial(execute, 'window'))
 
     def stop(self):
         if self.stopping or self.stopped:

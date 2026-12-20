@@ -918,21 +918,21 @@ def build_plan(
 def _summary(plan: Plan) -> str:
     blue_keepers = sum(shell.is_blue for shell in plan.keepers)
     lines = [
-        "Meshes analysed: {}".format(len({shell.shape for shell in plan.shells})),
-        "UV shells analysed: {}".format(len(plan.shells)),
-        "Overlap stacks: {}".format(len(plan.groups)),
-        "Original shells kept: {} (blue: {})".format(len(plan.keepers), blue_keepers),
-        "Shells to move: {}".format(len(plan.movers)),
+        "Meshes analysed: {:,}".format(len({shell.shape for shell in plan.shells})),
+        "UV shells analysed: {:,}".format(len(plan.shells)),
+        "Overlap stacks: {:,}".format(len(plan.groups)),
+        "Original shells kept: {:,} (blue: {:,})".format(len(plan.keepers), blue_keepers),
+        "Shells to move: {:,}".format(len(plan.movers)),
     ]
     if plan.preferred_keepers:
-        lines.append("User originals kept: {}".format(len(plan.preferred_keepers)))
+        lines.append("User originals kept: {:,}".format(len(plan.preferred_keepers)))
     if plan.anchors:
-        lines.append("Automatic originals: {}".format(len(plan.anchors)))
+        lines.append("Automatic originals: {:,}".format(len(plan.anchors)))
     if plan.ignored_outside_tile:
-        lines.append("Ignored outside source tile: {}".format(plan.ignored_outside_tile))
+        lines.append("Ignored outside source tile: {:,}".format(plan.ignored_outside_tile))
     if plan.skipped_without_anchor:
         lines.append(
-            "Stacks left unchanged (not present on anchor): {}".format(
+            "Stacks left unchanged (not present on anchor): {:,}".format(
                 plan.skipped_without_anchor
             )
         )

@@ -1,7 +1,7 @@
 """Shared live texel-density display, updated outside Maya DG notifications."""
 import math
 import time
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import uv_straight_texel as texel
@@ -132,7 +132,7 @@ class TexelDisplay(QtCore.QObject):
     def start(self, groups, resolution):
         self.stop()
         shells = [shell for group in groups for shell in group.shells]
-        self.reference_density = math.fsum(shell.density for shell in shells) / len(shells)
+        self.reference_density = texel._color_scale(shells)  # (blue, red) density range
         groups = texel._group(shells,5,self.reference_density,self.contrast)
         self.groups = groups
         self.resolution = int(resolution)
@@ -257,6 +257,68 @@ def stop_display():
         _display = None
 
 
+class RangeToggle(QtWidgets.QAbstractButton):
+    """Disclosure arrow in the gap beside a range swatch; the swatch is clickable too."""
+    def __init__(self, expanded):
+        super().__init__()
+        self.setCheckable(True);self.setChecked(expanded)
+        self.setFixedWidth(34)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Fixed,QtWidgets.QSizePolicy.Expanding)
+        self.setAttribute(QtCore.Qt.WA_Hover)
+        self.setObjectName('texelDensityToggle')
+        self.setAccessibleName('Subranges')
+        self.setToolTip('Show or hide up to four subranges.')
+        self.angle = 0. if expanded else -90.
+        self.animation = QtCore.QVariantAnimation(self)
+        self.animation.setEasingCurve(QtCore.QEasingCurve.OutQuart)
+        self.animation.valueChanged.connect(self.set_angle)
+        self.toggled.connect(self.turn)
+
+    def set_angle(self, angle):
+        self.angle = angle;self.update()
+
+    def turn(self, opened):
+        from uv_straight_preview import configure_height_animation, display_motion_enabled
+        self.animation.stop()
+        target = 0. if opened else -90.
+        if not display_motion_enabled():
+            self.set_angle(target);return
+        configure_height_animation(self.animation,self.angle,target,280 if opened else 165)
+        self.animation.start()
+
+    def paintEvent(self, event):
+        from uv_straight_preview import draw_display_chevron
+        painter = QtGui.QPainter(self)
+        if self.hasFocus():
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            painter.setPen(QtGui.QColor('#73a6eb'))
+            painter.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(.5,.5,-.5,-.5),5,5)
+        painter.setOpacity(1. if self.underMouse() or self.isChecked() else .7)
+        painter.translate(24,self.height()/2.)
+        painter.rotate(self.angle)
+        draw_display_chevron(painter,QtCore.QPointF(0,0))
+        painter.end()
+
+
+class SubrangeList(QtWidgets.QWidget):
+    """Rows keep their height while the disclosure clips them."""
+    def __init__(self, spacing):
+        super().__init__()
+        self.setObjectName('texelDensitySubranges')
+        self.content = QtWidgets.QWidget(self)
+        self.rows = QtWidgets.QVBoxLayout(self.content)
+        self.rows.setContentsMargins(0,spacing,0,0);self.rows.setSpacing(spacing)
+
+    def sizeHint(self):
+        return self.content.sizeHint()
+
+    def minimumSizeHint(self):
+        return self.content.minimumSizeHint()
+
+    def resizeEvent(self, event):
+        self.content.setGeometry(0,0,self.width(),max(self.height(),self.content.sizeHint().height()))
+
+
 class TexelDensityController(QtCore.QObject):
     """Bind each palette to one shared analysis scope and live color map."""
     def __init__(self, window, resolution, layout, legend):
@@ -297,9 +359,7 @@ class TexelDensityController(QtCore.QObject):
         for group in groups:
             key = self.range_key(group)
             children = texel._group(group.shells,4,group.color_reference,self.model.contrast)
-            self.add_range(group,key,False,len(children)>1)
-            if key in self.expanded_ranges and len(children)>1:
-                for child in children:self.add_range(child,key,True,True)
+            self.add_range(group,key,children if len(children)>1 else ())
         if hasattr(self.window,'adjust_popup_size'):
             QtCore.QTimer.singleShot(0,self.window.adjust_popup_size)
 
@@ -309,12 +369,32 @@ class TexelDensityController(QtCore.QObject):
         return frozenset((shell.mesh.name,shell.mesh.uv_set,shell.shell_id)
                          for shell in group.shells)
 
-    def toggle_range(self,key):
-        if key in self.expanded_ranges:self.expanded_ranges.remove(key)
-        else:self.expanded_ranges.add(key)
-        self.present(self.model.groups)
+    def set_expanded(self,key,reveal,opened):
+        if opened:self.expanded_ranges.add(key)
+        else:self.expanded_ranges.discard(key)
+        reveal.set_open(opened)
 
-    def add_range(self,group,key,child,expandable):
+    def add_range(self,group,key,children):
+        from uv_straight_preview import PaletteDisclosure
+        block = QtWidgets.QWidget()
+        column = QtWidgets.QGridLayout(block)
+        column.setContentsMargins(0,0,0,0);column.setSpacing(0)
+        if not children:
+            column.addWidget(self.range_row(group));self.layout.addWidget(block);return
+        expanded = key in self.expanded_ranges
+        toggle = RangeToggle(expanded)
+        # Same cell as the row: the arrow overlays the gap beside the swatch.
+        column.addWidget(self.range_row(group,toggle),0,0)
+        column.addWidget(toggle,0,0,QtCore.Qt.AlignLeft);toggle.raise_()
+        subranges = SubrangeList(self.layout.spacing())
+        for child in children:subranges.rows.addWidget(self.range_row(child,toggle,True))
+        subranges.setVisible(expanded)
+        column.addWidget(subranges,1,0)
+        reveal = PaletteDisclosure(subranges,self.window)
+        toggle.toggled.connect(lambda opened:self.set_expanded(key,reveal,opened))
+        self.layout.addWidget(block)
+
+    def range_row(self,group,toggle=None,child=False):
         import uv_straight as uv
         widget = QtWidgets.QWidget()
         widget.setObjectName('texelDensitySubrange' if child else 'texelDensityRange')
@@ -331,15 +411,15 @@ class TexelDensityController(QtCore.QObject):
             if uniform else '{:.1f} – {:.1f} px/unit · {} shells'.format(
                 group.minimum,group.maximum,len(group.shells)))
         button = QtWidgets.QPushButton(text)
-        button.setToolTip('Left-click to select UV shells in this density range.'+
-                         ('\nRight-click: '+('collapse subranges.' if child or key in self.expanded_ranges else
-                                    'show up to four subranges.') if expandable else
-                          '\nAll shells in this range have the same density.'))
-        if expandable:
+        button.setToolTip('Left-click to select UV shells in this density range.\n'+
+                          ('Right-click: show or hide up to four subranges.' if toggle else
+                           'All shells in this range have the same density.'))
+        if toggle:
             button.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
-            button.customContextMenuRequested.connect(lambda pos,key=key:self.toggle_range(key))
+            button.customContextMenuRequested.connect(lambda pos:toggle.toggle())
         button.clicked.connect(lambda checked=False,group=group: uv._run(lambda:texel.select_group(group)))
-        row.addWidget(button,1);self.layout.addWidget(widget)
+        row.addWidget(button,1)
+        return widget
 
     def analyse(self):
         groups = texel.analyse(self.resolution.value())

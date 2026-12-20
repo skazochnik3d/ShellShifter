@@ -22,14 +22,14 @@ class DensityGroup:
     maximum: float
     color: tuple
     shells: list
-    color_reference: float = None
+    color_reference: tuple = None  # (lowest, highest) density fixed at the start of analysis
 
 
-STOPS = ((0.00, (0.05, 0.22, 1.00)),
+STOPS = ((0.00, (0.12, 0.38, 1.00)),
          (0.25, (0.00, 0.92, 1.00)),
          (0.50, (0.15, 0.95, 0.24)),
          (0.75, (1.00, 0.92, 0.00)),
-         (1.00, (1.00, 0.20, 0.04)))
+         (1.00, (1.00, 0.13, 0.10)))
 
 
 def gradient(value):
@@ -92,23 +92,30 @@ MINIMUM_COLOR_SPAN = .02
 
 
 def _color_scale(shells):
+    """Return the (lowest, highest) density, or None when all are equal."""
     low = min(shell.density for shell in shells)
     high = max(shell.density for shell in shells)
     if math.isclose(low, high, rel_tol=DENSITY_REL_TOLERANCE,
                     abs_tol=DENSITY_ABS_TOLERANCE):
         return None
-    center = (low + high) * .5
-    span = max(high - low, center * MINIMUM_COLOR_SPAN)
-    return center - span * .5, span
+    # Keep a tiny spread from turning float noise into full blue/red.
+    middle = math.sqrt(low * high)
+    half = max(math.log(high / low), MINIMUM_COLOR_SPAN) * .5
+    return middle * math.exp(-half), middle * math.exp(half)
 
 
 def _density_color(density, scale, reference=None,contrast=1.):
-    if reference is not None:
-        # Fixed analysis reference: monotonic for every positive density, with
-        # no min/max clipping or recoloring of unchanged shells after an edit.
-        position=density / (density + reference)
-    else:position=.5 if scale is None else (density - scale[0]) / scale[1]
-    return gradient(.5+(position-.5)*contrast)
+    # Lowest density is always blue, highest red, and their geometric middle
+    # green. A fixed analysis range keeps unchanged shells' colors after edits.
+    low_high = reference if reference is not None else scale
+    if low_high is None or not 0. < low_high[0] < low_high[1] or density <= 0.:
+        return gradient(.5)
+    low, high = low_high
+    position = min(1., max(0., math.log(density / low) / math.log(high / low)))
+    # Contrast bends the curve but never moves its ends: >1 pushes values
+    # away from green, <1 spreads the shades around green.
+    offset = 2. * position - 1.
+    return gradient(.5 + .5 * math.copysign(abs(offset) ** (1. / max(contrast, 1e-6)), offset))
 
 
 def _group(shells, group_count, color_reference=None,contrast=1.):
@@ -282,10 +289,11 @@ def viewport_payload(groups, alpha=.72,contrast=1.):
 
 def viewport_color_payload(groups,contrast=1.):
     """Return Maya-native per-face colors without a custom VP2 draw node."""
+    from itertools import repeat
     payload = []
     for shell, rgb in _colored_shells(groups,contrast):
-        payload.extend((shell.mesh.name, face, tuple(rgb)+(1.,))
-                       for face in shell.face_ids)
+        rgba = tuple(rgb)+(1.,)  # One tuple per shell: the viewport layer groups faces by it.
+        payload.extend(zip(repeat(shell.mesh.name), shell.face_ids, repeat(rgba)))
     return payload
 
 

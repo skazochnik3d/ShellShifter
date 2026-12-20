@@ -106,6 +106,41 @@ def overlap_groups(surfaces, progress=None):
     return sorted(result.values(),key=lambda group:group[0])
 
 
+def matched_groups(surfaces, groups, ratio=.8, grid=512):
+    """Split overlap groups: two shells stack when their common area is at least
+    `ratio` of the larger shell. Areas use the same scanline union as Packing."""
+    from uv_straight_pack_metrics import union_area
+    result=[]
+    for group in groups:
+        if len(group)<2:result.append(list(group));continue
+        points=[np.asarray(surfaces[i],dtype=np.float64).reshape(-1,3,2) for i in group]
+        low=np.min([p.min(axis=(0,1)) for p in points if len(p)],axis=0)
+        high=np.max([p.max(axis=(0,1)) for p in points if len(p)],axis=0)
+        # One local frame per group keeps all three areas on the same scanlines.
+        extent=max(float((high-low).max()),1e-12)
+        local=[(p-low)/extent for p in points];size=tuple(float(v) for v in (high-low)/extent)
+        area=lambda p:union_area(p,grid,size) if len(p) else 0.
+        areas=[area(p) for p in local];boxes=[(p.min(axis=(0,1)),p.max(axis=(0,1))) if len(p) else None for p in local]
+        parents=list(range(len(group)))
+        def root(i):
+            while parents[i]!=i:parents[i]=parents[parents[i]];i=parents[i]
+            return i
+        for i in range(len(group)):
+            for j in range(i+1,len(group)):
+                if root(i)==root(j) or boxes[i] is None or boxes[j] is None:continue
+                need=ratio*max(areas[i],areas[j])
+                # The common area is at most the smaller shell and the common box.
+                common=np.minimum(boxes[i][1],boxes[j][1])-np.maximum(boxes[i][0],boxes[j][0])
+                if min(areas[i],areas[j])<need or np.prod(np.maximum(common,0.))<need:continue
+                same=local[i].shape==local[j].shape and np.array_equal(local[i],local[j])
+                if same or areas[i]+areas[j]-area(np.concatenate((local[i],local[j])))>=need:
+                    parents[root(i)]=root(j)
+        split={}
+        for i,index in enumerate(group):split.setdefault(root(i),[]).append(index)
+        result.extend(split.values())
+    return sorted((sorted(g) for g in result),key=lambda g:g[0])
+
+
 def _outline_edges(edges, points):
     adjacent=defaultdict(list)
     for a,b in edges:adjacent[a].append(b);adjacent[b].append(a)

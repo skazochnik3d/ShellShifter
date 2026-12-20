@@ -197,7 +197,7 @@ class OpenCLPlacement:
                 raise GPUUnavailable('GPU kernel compilation: '+log.value.decode('utf8', 'replace'))
             names=(b'locate', b'commit', b'raster',b'raster_shell',b'rotate_shapes',
                    b'pad_shapes',b'count_runs',b'prefix_runs',b'emit_runs',b'locate_batch',b'commit_batch',
-                   b'validate_fixed',b'locate_multi',b'commit_multi',b'assemble_batch',b'solid_shapes',b'raster_shell_float',b'shelf_layouts',b'locate_multi_direct',b'commit_multi_direct',b'circle_shapes',b'fixed_decide',b'fixed_commit',b'coarse_rows',b'interior_probes',b'locate_multi_simple',b'locate_multi_direct_simple')
+                   b'validate_fixed',b'locate_multi',b'commit_multi',b'assemble_batch',b'solid_shapes',b'raster_shell_float',b'shelf_layouts',b'locate_multi_direct',b'commit_multi_direct',b'circle_shapes',b'fixed_decide',b'fixed_commit',b'coarse_rows',b'interior_probes',b'locate_multi_simple',b'locate_multi_direct_simple',b'chain_next',b'chain_flags')
             if experimental:names+=(b'sequence_begin',b'sequence_flags',b'sequence_finish',b'edit_placed',b'locate_multi_excluding',b'locate_multi_excluding_simple')
             self.named={}
             for name in names:
@@ -348,6 +348,9 @@ class OpenCLPlacement:
         for index,value in enumerate(args):
             _check(self.api.clSetKernelArg(kernel,index,ct.sizeof(value),ct.byref(value)),
                    'Setting GPU argument')
+
+    def _argument(self,kernel,index,value):
+        _check(self.api.clSetKernelArg(kernel,index,ct.sizeof(value),ct.byref(value)),'Setting GPU argument')
 
     def _enqueue(self,kernel,shape,offset=None,local=None):
         sizes=(ct.c_size_t*len(shape))(*shape)
@@ -585,7 +588,8 @@ class OpenCLPlacement:
         entry=dict(raw=raw,desc=descriptors,runs=runs,host=desc,w=w,h=h,iw=iw,ih=ih,
                    keys=keys,cache_key=key,raw_bytes=raw_words*4,run_bytes=runs_count*16,
                    hierarchical=bool(desc[0,15]>=0),
-                   simple=False,
+                   simple=False,max_x=int(desc[:,13].max()),max_y=int(desc[:,14].max()),
+                   words=int(desc[:,2].max()),rows=int(desc[:,1].max()),
                    bytes=raw_words*4+desc.nbytes+max(4,runs_count*16))
         self.prepared[key]=entry;self.cache_bytes+=entry['bytes']
         # A bounded cache avoids consuming the memory Maya needs for its scene.
@@ -795,6 +799,21 @@ class OpenCLPlacement:
         return result
 
     @_profile_span('place_many')
+    def _summary(self,slots,hierarchical):
+        # A multi-commit adds bits to both the tile and its valid summary.
+        # Rebuild only after a different writer invalidated the summary.
+        p,i=ct.c_void_p,ct.c_int
+        if self.coarse_slots!=slots:self.coarse_slots=0
+        if not hierarchical and self.coarse_slots!=slots:return self.tile
+        height=(self.size+7)//8
+        coarse=self._buffer('coarse_tile',slots*height*self.stride*4)
+        if self.coarse_slots!=slots:
+            self._launch('coarse_rows',[p(self.tile),p(coarse),i(self.stride),i(self.size),i(slots)],
+                         (self.stride,height,slots))
+            self.hierarchy_rebuilds+=1
+            self.coarse_slots=slots
+        return coarse
+
     def place_many(self,indices,scale,gap,margin,rotate,monitor):
         entries=[]
         try:
@@ -846,19 +865,8 @@ class OpenCLPlacement:
                         self.current_modes[slot]=1
             modes=self._write('placement_modes',np.asarray(self.current_modes,dtype=np.int32),False)
             horizontal=self._write('horizontal_rotations',np.full(len(indices),3,dtype=np.int32),False)
-            coarse=self.tile
             hierarchical=self.hierarchy and any(e['hierarchical'] for e in bound)
-            # A multi-commit adds bits to both the tile and its valid summary.
-            # Rebuild only after a different writer invalidated the summary.
-            if self.coarse_slots!=len(entries):self.coarse_slots=0
-            if hierarchical or self.coarse_slots==len(entries):
-                height=(self.size+7)//8
-                coarse=self._buffer('coarse_tile',len(entries)*height*self.stride*4)
-            if hierarchical and self.coarse_slots!=len(entries):
-                self._launch('coarse_rows',[p(self.tile),p(coarse),i(self.stride),i(self.size),i(len(entries))],
-                             (self.stride,height,len(entries)))
-                self.hierarchy_rebuilds+=1
-                self.coarse_slots=len(entries)
+            coarse=self._summary(len(entries),hierarchical)
             prefix=[p(self.tile)] if simple else [p(self.tile),p(coarse),i(hierarchical),i(self.interval_order)]
             common=prefix+shape_args+[p(active),i(len(entries)),i(4 if rotate else 1),
                     i(self.stride),i(self.size),i(margin),p(modes),p(horizontal)]
@@ -922,6 +930,104 @@ class OpenCLPlacement:
                     locations=[new if old is None else old for old,new in zip(locations,exact_locations)]
                 finally:self.exact_groups=previous
             return locations
+        finally:self.protected.clear()
+
+    def can_chain(self,lanes):
+        return (lanes<=4 and self.origin_step()>1 and self.shape_profiles is None and
+                self.excluded_origins is None and self.sequence_steps==1)
+
+    def lane_mode(self,slot,index,rotate):
+        """Same per-shell objective as place_many."""
+        width,height=self.boxes[index]
+        if rotate and max(width,height)>=2*min(width,height):return 1
+        requested=getattr(self,'placement_modes',None)
+        return requested[slot] if requested is not None else slot%2
+
+    def _constant(self,name,values):
+        key=('chain',name,values)
+        return self.buffers[key][0] if key in self.buffers else self._write(key,np.asarray(values,dtype=np.int32),False)
+
+    @_profile_span('place_chain')
+    def place_chain(self,lanes,scale,gap,margin,rotate,monitor):
+        """Queue each lane's next shells and read all their origins once.
+
+        Equivalent to repeated place_many calls. A lane's result is shorter than
+        its request when a shell needs the full scan; its tile then holds only
+        the shells before it, and the other lanes are unaffected.
+        """
+        slots=len(lanes);count=max(map(len,lanes))
+        steps=[[lane[at] if at<len(lane) else None for lane in lanes] for at in range(count)]
+        try:
+            entries=self.prepare_many([index for row in steps for index in row],scale,gap,margin,rotate,monitor)
+            p,i=ct.c_void_p,ct.c_int
+            alive=self._write('chain_alive',np.ones(slots,dtype=np.int32),False)
+            active=self._buffer('chain_active',slots*4);best=self._buffer('chain_best',slots*4)
+            origins=self._buffer('chain_origins',slots*4);output=self._buffer('chain_output',count*slots*4)
+            horizontal=self._constant('rotations',(3,)*slots)
+            sampling=self.origin_step();rotations=4 if rotate else 1
+            following=self.named['chain_next'];flags=self.named['chain_flags']
+            following_args=lambda valid,offset:[p(alive),p(active),p(valid),p(best),p(origins),p(output),i(slots),i(margin),i(offset)]
+            self._arguments(flags,[p(alive),p(active),p(best),p(origins),i(slots),i(margin),i(self.size),i(sampling),i(0)])
+            refining=0
+            def set_flags(value):
+                nonlocal refining
+                if value!=refining:
+                    self._argument(flags,8,i(value));refining=value
+                self._enqueue(flags,(slots,))
+            for number,indices in enumerate(steps):
+                monitor.check()
+                row=entries[number*slots:(number+1)*slots]
+                self._arguments(following,following_args(self._constant('valid',tuple(int(e is not None) for e in row)),(number-1)*slots))
+                self._enqueue(following,(slots,))
+                present=[e for e in row if e is not None]
+                if not present:continue
+                bound=[e or present[0] for e in row]
+                four=bound+[present[0]]*(4-slots)
+                modes=self._constant('modes',tuple(0 if index is None else self.lane_mode(slot,index,rotate) for slot,index in enumerate(indices)))
+                simple=all(e['simple'] for e in bound) or not (self.hierarchy or self.interval_order)
+                hierarchical=self.hierarchy and any(e['hierarchical'] for e in bound)
+                coarse=self._summary(slots,hierarchical)
+                kernel=self.named['locate_multi_direct_simple' if simple else 'locate_multi_direct']
+                prefix=[p(self.tile)] if simple else [p(self.tile),p(coarse),i(hierarchical),i(self.interval_order)]
+                shared=prefix+[p(e['runs']) for e in four]+[p(e['desc']) for e in four]+[p(active),i(slots),i(rotations),
+                        i(self.stride),i(self.size),i(margin),p(modes),p(horizontal),p(origins)]
+                self._arguments(kernel,shared+[i(sampling),i(0),p(best)])
+                max_x=max(e['max_x'] for e in present);max_y=max(e['max_y'] for e in present)
+                nx=((max_x-margin)//sampling+32)//32*32
+                rows=(max_y-margin)//sampling+1
+                bundle=512 if len(self.boxes)>=512 else 128
+                for first in range(0,rows,bundle):
+                    # Lanes that already found an origin skip the later rows.
+                    if first:set_flags(0)
+                    for chunk in range(first,min(rows,first+bundle),128):
+                        ny=((min(128,rows-chunk)+3)//4)*4
+                        self._enqueue(kernel,(nx,ny,4*slots),(0,chunk,0),(32,4,1))
+                        self.candidates+=nx*ny*4*slots
+                set_flags(1)
+                self._argument(kernel,len(shared),i(1));self._argument(kernel,len(shared)+1,i(1))
+                nx=((max_x-margin+32)//32)*32;ny=((sampling+3)//4)*4
+                self._enqueue(kernel,(nx,ny,4*slots),None,(32,4,1))
+                self.candidates+=nx*ny*4*slots
+                self._launch('commit_multi_direct',[p(self.tile)]+[p(e['raw']) for e in four]+[p(e['desc']) for e in four]+
+                    [p(best),p(modes),i(slots),i(rotations),i(self.stride),i(self.size),p(coarse),i(self.coarse_slots==slots)],
+                    (max(e['words'] for e in bound),max(e['rows'] for e in bound),slots))
+            self._arguments(following,following_args(self._constant('valid',(0,)*slots),(count-1)*slots))
+            self._enqueue(following,(slots,))
+            values=self._read(output,np.empty((count,slots),dtype=np.uint32)).tolist()
+            monitor.check()
+            result=[]
+            for slot,lane in enumerate(lanes):
+                found=[]
+                for at,index in enumerate(lane):
+                    value=values[at][slot]
+                    if value==0xffffffff:break
+                    position,rank=divmod(value,4);y,x=divmod(position,self.size)
+                    host=entries[at*slots+slot]['host']
+                    variant=int(np.flatnonzero(host[:,12]==rank)[0])
+                    y-=self.lane_mode(slot,index,rotate)*int(host[variant,1])
+                    found.append((x,y,int(host[variant,11])))
+                result.append(found)
+            return result
         finally:self.protected.clear()
 
     @_profile_span('place_sequence')

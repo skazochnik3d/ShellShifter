@@ -156,7 +156,7 @@ def request_uninstall(manager):
     manager.stop()
     for window in windows:
         window.close()
-    for name, method in (('uv_straight_menu', 'uninstall'), ('uv_straight_native', 'disable'),
+    for name, method in (('uv_straight_menu', 'uninstall'), ('uv_straight_groups_ui', 'stop_display'), ('uv_straight_native', 'disable'),
                          ('uv_straight_texture_reload', 'stop'), ('uv_straight_group_visibility', 'stop')):
         module = sys.modules.get(name)
         if module:

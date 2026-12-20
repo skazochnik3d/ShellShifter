@@ -88,7 +88,7 @@ class Visibility(QtCore.QObject):
             fn=om.MFnMesh(handle.object())
             meshes.append((name,fn.currentUVSetName(),fn.numPolygons,
                            cmds.getAttr(name+'.displayFacesWithGroupId')))
-        return (state,tuple(cmds.ls(selection=True,long=True) or []),
+        return (state,tuple(om.MGlobal.getActiveSelectionList().getSelectionStrings()),
                 tuple((editor,bool(cmds.textureWindow(editor,query=True,useFaceGroup=True))) for editor in editors),tuple(meshes))
 
     def sync(self,editor_names=None):

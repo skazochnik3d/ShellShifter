@@ -667,18 +667,31 @@ def manager():
 class UpdateController:
     def __init__(self, window, layout):
         from uv_straight_icons import ActionButton
+        from uv_straight_preview import palette_card, style_palette_action
+        update_card, update_layout = palette_card(window, 'updateStatus')
+        maintenance_card, maintenance_layout = palette_card(window, 'updateMaintenance', 'Maintenance')
+        layout.addWidget(update_card)
+        layout.addWidget(maintenance_card)
         self.manager = manager()
         self.connected = True
         label = QtWidgets.QLabel('ShellShifter ' + self.manager.current)
-        layout.addWidget(label)
+        update_layout.addWidget(label)
+        self.status = QtWidgets.QLabel()
+        self.status.setObjectName('shellshifterUpdateStatus')
+        self.status.setProperty('displayFieldLabel', True)
+        self.status.setWordWrap(True)
+        update_layout.addWidget(self.status)
         self.button = ActionButton('Check for Updates', 'updates')
+        self.button.setProperty('palettePrimary', True)
         self.button.setObjectName('checkForUpdates')
         self.button.clicked.connect(self.manager.manual_check)
-        layout.addWidget(self.button)
+        update_layout.addWidget(self.button)
         self.uninstall_button = QtWidgets.QPushButton('Uninstall ShellShifter')
         self.uninstall_button.setObjectName('uninstallShellShifter')
         self.uninstall_button.clicked.connect(self.uninstall)
-        layout.addWidget(self.uninstall_button)
+        maintenance_layout.addWidget(self.uninstall_button)
+        for control in (self.button, self.uninstall_button):
+            style_palette_action(control)
         window.shortcut_actions['check_updates'] = self.manager.manual_check
         window.destroyed.connect(self.stop)
         self.manager.changed.connect(self.sync)
@@ -686,6 +699,8 @@ class UpdateController:
         self.manager.start()
 
     def sync(self):
+        import uv_straight_language as language
+        language.show_message(self.status, self.manager.status)
         self.button.setToolTip(self.manager.status)
         self.button.setEnabled(not self.manager.busy and not self.manager.pending_restart)
         self.uninstall_button.setEnabled(not self.manager.busy)

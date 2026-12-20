@@ -1,9 +1,9 @@
-ShellShifter 1.4.264 — installation for Maya 2027
+ShellShifter 1.4.266 — installation for Maya 2025
 ==================================================
 
 Requirements
 ------------
-Tested environment: Windows, Autodesk Maya 2027.
+Tested environment: Windows, Autodesk Maya 2025.
 Uses Maya's bundled Python, Qt and NumPy; no separate Python packages needed.
 GPU packing requires OpenCL 1.2, double precision (FP64) and an OpenCL-enabled
 graphics driver. CUDA Toolkit, PyOpenCL and UVPackmaster are not required.
@@ -12,7 +12,7 @@ Unwrap Mesh uses Maya's standard Unfold3D plug-in.
 Installation
 ------------
 1. Extract the entire ZIP to a temporary folder.
-2. In Maya 2027, select the Shelf tab for the new button.
+2. In Maya 2025, select the Shelf tab for the new button.
 3. Drag install_shellshifter.py into the 3D viewport.
 4. Maya copies the plugin into its scripts directory and saves the Shelf button.
    If ShellShifter was already loaded, restart Maya after saving your scene.
@@ -24,7 +24,7 @@ Open Windows > General Editors > Script Editor, select its Python tab and
 run the following code, replacing the example with your extracted folder:
 
     import runpy
-    folder = r'C:\path\to\ShellShifter_1.4.264'
+    folder = r'C:\path\to\ShellShifter_1.4.266'
     runpy.run_path(folder + '/install_shellshifter.py')['onMayaDroppedPythonFile']()
 
 This runs the same installer, adds the shelf button and opens the panel.
@@ -33,37 +33,56 @@ Getting started
 ---------------
 Open the UV Editor and select a mesh, UVs or UV shells.
 Choose a section from ShellShifter's sidebar:
-- Unwrap: Unwrap Mesh cuts selected and hard edges, builds a geometry-based
+- Unwrap: Unwrap Mesh retains existing UV seams, including soft-edge seams,
+  adds selected and hard-edge cuts, builds a geometry-based
   seed and refines it without pins. A free edge/diagonal length pass reduces
   unwanted bending and uneven stretch, then Orient Shells and silent
   automatic packing finish the operation.
   Existing pins are cleared and no H/V pins are assigned automatically.
   One Undo restores the whole operation. Unfold and Relax use your assigned pins.
-- Packing: Pack UVs repacks selected shells; Pack to Other fits them around
-  unselected shells, keeping those shells fixed.
+  Unwrap Mesh, Unfold, Relax, Straighten Quads and Orient Shells now share this
+  section, with buttons arranged in two columns.
+- Packing: the single Pack UVs button fits selected shells around existing,
+  unselected shells, keeping those shells fixed. Tile beside it selects a whole
+  target tile by clicking in the UV Editor; Esc cancels tile selection.
 - Packing: To Square stretches selected shells from the bottom half
   to the full square: V ×2 around V=0. To Rectangle reverses it: V ×0.5.
   U stays unchanged; selecting part of a shell includes the whole shell.
   Each conversion is a single Undo operation.
 - Packing: UV Area sets the packing bounds. Square uses the full tile;
-  Bottom Half uses the bottom half of the tile: U 0–1, V 0–0.5.
-  Shell proportions stay unchanged. Pixel margins use the square Texture Size
-  and the chosen area boundaries. Pack UVs and Pack to Other share this setting;
+  Half uses the bottom half of the tile: U 0–1, V 0–0.5.
+  Shell proportions stay unchanged. Pixel margins use the square Size
+  and the chosen area boundaries, relative to the selected target tile;
   free space is measured relative to the chosen area.
-- Orient & Straighten: Orient Shells rotates each selected shell to the nearest
+  With Density off, each shell retains its UV scale and texel density; if a
+  full fit is unavailable, UVs remain unchanged. Density on normalizes density
+  and scales to fit. UV Stacks keeps overlapping stacks together.
+  Fill Gaps redistributes small groups into free pockets as the final step.
+- Unwrap: Orient Shells rotates each selected shell to the nearest
   U/V axis, at most 45 degrees. Two UV points define a line; more points fit
   selected contour directions. Shell shape and scale are preserved.
-- Orient & Straighten: Straighten Quads rectangularizes selected
+- Unwrap: Straighten Quads rectangularizes selected
   quad shells and marks their H/V borders. It does not run Unfold afterward.
   The entire operation is a single Undo.
 - Materials: compact two-column buttons show full material names without
   nested groups, in reading order. Click selects UVs, Ctrl adds materials,
   Shift selects a range. Tooltips show full long names. Each object's
   current UV set is used.
+  Texture cards below support previews, click-to-load and file drag/drop.
+  Clicking the active material again hides the cards; another click shows them.
+  + adds a custom texture type. Cyan borders mark supported shader inputs;
+  yellow marks transfer-only maps. Legacy Blinn/Lambert/Phong/Anisotropic AO
+  connects to Diffuse. Right-click to inspect a map in Base Color; Base Color's
+  Restore View action or choosing the inspected map again restores the shader.
+- Texture transfer: enable Prepare Texture Transfer before packing. Afterwards,
+  green materials are ready; click an indicator to exclude/re-enable transfer.
+  Set resolution and output path, then transfer and reconnect textures.
+  OpenCL GPU transfer falls back to CPU if unavailable. Original files stay
+  intact; new PNGs preserve source 8/16-bit depth. Padding uses Gap; sampling 4x.
 - UV Checks: pixel and map-size settings are at the start of Shells & Edges. Actions are grouped
   into Shells & Edges, Overlaps and UV Sets.
-- UV Checks: Select Overlaps selects all intersecting shells. Check Overlaps
-  selects invalid shells; at least 99% UV area agreement is accepted.
+- UV Checks: Select Overlaps selects all intersecting shells. Bad Overlaps
+  selects invalid shells; at least 95% UV area agreement is accepted.
   Agreement means intersection area / union area (IoU).
 - UV Checks: Fix Butterfly Overlaps restores sewn fold boundaries on selected
   meshes or shells. UV coordinates are kept; the operation supports Undo.
@@ -92,8 +111,10 @@ Default shortcuts are active after opening ShellShifter:
 - Shift + mouse wheel: Auto H/V angle. The current angle appears above
   the cursor while scrolling, then fades out automatically.
 
-Packing defaults: Texture Size 2048, Shell Spacing 10 px, Border Margin 5 px,
-Search Limit Unlimited. Choose the texture resolution for your project.
+Packing defaults: Size 4096, Gap 10 px, Margin 5 px,
+Time and Iters unlimited (infinity). Sizes step through powers of two, 2–8192.
+The first reached time/iteration limit retains the best complete result.
+Choose the texture resolution for your project.
 Unlimited searches until Stop and Keep Best; that button stops the search
 and applies the best complete layout. Settings are saved in this user's
 Maya preferences. Enable Undo must be on for UV editing operations.

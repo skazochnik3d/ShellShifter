@@ -401,15 +401,16 @@ def link_current_uv_sets(material,file,records=None):
     """Explicit links also cover hidden auxiliary inputs and checker materials."""
     from uv_straight_materials import read as material_records
     identity=(cmds.ls(material,uuid=True) or [None])[0]
-    plugs=[]
+    plugs=[];custom=False
     for record in material_records() if records is None else records:
         if record.uuid!=identity:continue
         for binding in record.bindings:
-            for index in cmds.getAttr(binding.path+'.uvSet',multiIndices=True) or []:
+            for position,index in enumerate(cmds.getAttr(binding.path+'.uvSet',multiIndices=True) or []):
                 plug=binding.path+'.uvSet[{}].uvSetName'.format(index)
                 if cmds.getAttr(plug)==binding.uv_set:
-                    plugs.append(plug);break
-    if not plugs:return
+                    plugs.append(plug);custom=custom or position>0;break
+    # Maya reads the first UV set without a link; a chooser would list the textures as mesh outputs.
+    if not plugs or not custom:return
     place=(cmds.listConnections(file+'.uvCoord',source=True,destination=False) or [None])[0]
     chooser=cmds.shadingNode('uvChooser',asUtility=True,name='SS_TextureUV#',skipSelect=True)
     for index,plug in enumerate(sorted(set(plugs))):cmds.connectAttr(plug,chooser+'.uvSets[{}]'.format(index))

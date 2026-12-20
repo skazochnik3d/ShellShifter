@@ -215,10 +215,7 @@ def _write(path, pixels, depth, color_space):
                 image.setColorSpace(color_space)
             if not image.save(str(temporary), fmt.upper()):
                 raise ValueError('Could not write {} output.'.format(fmt.upper()))
-        if os.name == 'nt':
-            temporary.rename(path)  # Windows rename rejects an existing destination.
-        else:
-            os.link(temporary, path)
+        os.replace(temporary, path)  # Replaces an earlier output in one step.
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -231,8 +228,8 @@ def convert(path, directory, size, fmt, depth, *, thresholds=_thresholds):
     if fmt not in ('tif', 'tga', 'png') or depth not in (8, 16) or (fmt == 'tga' and depth != 8):
         raise ValueError('TGA supports 8 bits per channel. Use TIFF or PNG for 16-bit output.')
     target = Path(directory) / (source.stem + '.' + fmt)
-    if target.exists():
-        raise ValueError('Output already exists: ' + str(target))
+    if target.exists() and os.path.samefile(target, source):
+        raise ValueError('The output would replace its source file. Choose another folder.')
     pixels, input_depth, color_space = _read(source)
     height, width = pixels.shape[:2]
     if size:
@@ -250,7 +247,7 @@ def convert(path, directory, size, fmt, depth, *, thresholds=_thresholds):
     return target
 
 
-def convert_batch(paths, directory, size, fmt, depth):
+def convert_batch(paths, directory, size, fmt, depth, progress=None):
     """Reuse up to three dither fields per batch, capped at 48 MiB."""
     cached = lru_cache(maxsize=3)(_thresholds)
 
@@ -261,10 +258,12 @@ def convert_batch(paths, directory, size, fmt, depth):
         return _thresholds(shape, seed)
 
     count, errors = 0, []
-    for path in paths:
+    for index, path in enumerate(paths):
         try:
             convert(path, directory, size, fmt, depth, thresholds=thresholds)
             count += 1
         except Exception as error:
             errors.append('{}: {}'.format(Path(path).name, error))
+        if progress is not None:
+            progress(index + 1, len(paths))
     return count, errors

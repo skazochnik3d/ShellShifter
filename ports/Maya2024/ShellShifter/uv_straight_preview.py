@@ -1,5 +1,6 @@
 """Tool UI, color preview and optional native UV-editor annotations."""
 from pathlib import Path
+import sys
 
 from PySide2 import QtCore, QtGui, QtWidgets
 from uv_straight_qt5 import signals_blocked
@@ -27,8 +28,182 @@ SECTION_DEFINITIONS = (
     ('settings', 'Keymaps', False), ('updates', 'Updates', False))
 
 
+
+DISPLAY_MENU_STYLE = """
+    QMenu, QComboBox QAbstractItemView {
+        background: #252525; color: #eeeeee; border: 1px solid #494949;
+        border-radius: 9px; padding: 4px; outline: 0;
+        selection-background-color: #354d70; selection-color: #ffffff;
+    }
+    QComboBox QAbstractItemView { border-radius: 0; padding: 0; }
+    QMenu::item, QComboBox QAbstractItemView::item {
+        padding: 5px 9px; border-radius: 5px; min-height: 18px;
+    }
+    QMenu::item:selected, QComboBox QAbstractItemView::item:selected {
+        background: #354d70; color: #ffffff;
+    }
+"""
+
+DISPLAY_STYLE = """
+    QFrame#section_display, QFrame#section_unwrap, QFrame#section_packing,
+    QFrame#section_checks, QFrame#section_materials, QFrame#section_overlaps,
+    QFrame#section_settings { background: #2e2e2e; border: 1px solid #333333; border-radius: 12px; }
+    QFrame[displayCard="true"] { background: #242424; border: 1px solid #202020; border-radius: 10px; }
+    QFrame[displayCard="true"][displayOff="true"] { background: #2e2e2e; border-color: #393939; }
+    QFrame#texelDensityResults { background: #292929; border: 1px solid #393939; border-radius: 7px; }
+    QFrame#texelDensityResults QPushButton { background: transparent; border-color: transparent; text-align: left; }
+    QFrame#texelDensityResults QPushButton:hover { background: #3a3a3a; }
+    QFrame#texelDensityResults QPushButton:focus { border-color: #73a6eb; }
+    QLabel[displayFieldLabel="true"] { color: #a4a4a4; }
+    QLabel#unwrapCardTitle, QLabel#paletteCardTitle { color: #dedede; font-weight: 600; }
+    QLineEdit { min-height: 17px; }
+    QPushButton:checked { background: #354d70; border-color: #5072a1; }
+    QPushButton[palettePrimary="true"]:enabled { background: #354d70; border-color: #5072a1; }
+    QPushButton[palettePrimary="true"]:hover { background: #3d5980; border-color: #688cbc; }
+    QPushButton[palettePrimary="true"]:pressed { background: #293e5b; }
+    QPushButton[palettePrimary="true"]:focus { border-color: #96bbef; }
+    QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { background: #333333; }
+    QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover { background: #4b4b4b; }
+    QFrame[displayDivider="true"] { background: #353535; border: 0; }
+    QPushButton {
+        background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #3e3e3e,stop:1 #373737);
+        border: 1px solid #494949; border-radius: 8px; padding: 3px 5px;
+    }
+    QPushButton:hover { background: #494949; border-color: #595959; }
+    QPushButton:pressed { background: #303030; border-color: #282828; }
+    QPushButton:focus { border-color: #73a6eb; }
+    QPushButton:disabled { background: #2e2e2e; border-color: #363636; color: #969696; }
+    QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {
+        background: #1d1d1d; border-color: #393939; border-radius: 8px;
+        selection-background-color: #354d70;
+    }
+    QSpinBox QLineEdit, QDoubleSpinBox QLineEdit { background: transparent; border: 0; padding: 0; }
+    QDoubleSpinBox#texelDensityValue { padding: 0 1px; min-width: 0; }
+    QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: #73a6eb; }
+    QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled { background: #242424; color: #a2a2a2; }
+    QComboBox::down-arrow { image: none; }
+    QToolButton#displayMapSizeMenu { border-radius: 5px; padding: 0; }
+    QToolButton#displayMapSizeMenu:hover { background: #393939; }
+    QToolButton#displayMapSizeMenu:focus { border: 1px solid #73a6eb; }
+    QToolButton#displayMapSizeMenu::menu-indicator { image: none; width: 0; }
+"""
+
+
+# Unwrap only: flat controls, borderless cards, quiet card titles (approved 2026-12-09).
+UNWRAP_STYLE = """
+    QFrame[displayCard="true"] { border-color: transparent; }
+    QLabel#unwrapCardTitle { color: #b4b4b4; font-weight: 600; font-size: 12px; }
+    QPushButton { background: #3a3a3a; border: 1px solid #2c2c2c; border-top-color: #474747; }
+    QPushButton:hover { background: #434343; border-color: #333333; border-top-color: #505050; }
+    QPushButton:pressed { background: #303030; border-color: #282828; }
+    QPushButton:focus { border-color: #73a6eb; }
+    QPushButton[palettePrimary="true"]:enabled { color: #ffffff; border-color: #2c4260; border-top-color: #5a77a0; }
+    QPushButton[palettePrimary="true"]:focus { border-color: #96bbef; }
+"""
+
+# Unwrap A1 (approved 2026-12-16): lighter buttons that stand off the card.
+UNWRAP_A1_STYLE = UNWRAP_STYLE + """
+    QPushButton {
+        background: #4a4a4a; color: #f2f2f2; padding: 0 3px; min-height: 27px; max-height: 27px;
+        border-color: #4a4a4a; border-top-color: #5c5c5c; border-bottom-color: #1a1a1a;
+    }
+    QPushButton:hover { background: #555555; border-color: #555555; border-top-color: #676767; border-bottom-color: #1a1a1a; }
+    QPushButton:pressed { background: #3c3c3c; border-color: #3c3c3c; }
+    QPushButton:focus { border-color: #73a6eb; }
+    QPushButton[palettePrimary="true"]:enabled { background: #3f6094; border-color: #3f6094; border-top-color: #6488bd; border-bottom-color: #1a1a1a; }
+    QPushButton[palettePrimary="true"]:hover { background: #4a6ea6; }
+    QPushButton[palettePrimary="true"]:pressed { background: #334e79; }
+    QPushButton[palettePrimary="true"]:focus { border-color: #96bbef; }
+    QSpinBox, QDoubleSpinBox { color: #f2f2f2; }
+"""
+# Transform rows share these widths, so both rows use the same edges.
+UNWRAP_LEFT_WIDTH, UNWRAP_SIDE_WIDTH = 81, 34
+
+# Packing reuses the Unwrap language; its card titles get the same quiet style.
+PACKING_STYLE = UNWRAP_STYLE + """
+    QPushButton { background: #4a4a4a; border-color: #4a4a4a; border-top-color: #5c5c5c; border-bottom-color: #1a1a1a; }
+    QPushButton:hover { background: #555555; border-color: #555555; border-top-color: #676767; border-bottom-color: #1a1a1a; }
+    QPushButton:pressed { background: #3c3c3c; border-color: #3c3c3c; }
+    QPushButton:focus { border-color: #73a6eb; }
+    QPushButton:disabled { background: #2e2e2e; border-color: #363636; }
+    QPushButton[palettePrimary="true"]:enabled { background: #3f6094; border-color: #3f6094; border-top-color: #6488bd; border-bottom-color: #1a1a1a; }
+    QPushButton[palettePrimary="true"]:hover { background: #4a6ea6; }
+    QPushButton[palettePrimary="true"]:pressed { background: #334e79; }
+    QPushButton[palettePrimary="true"]:focus { border-color: #96bbef; }
+    QLabel#paletteCardTitle { color: #b4b4b4; font-weight: 600; font-size: 12px; }
+"""
+
+
+def pin_axis_icon(axis):
+    # A short segment in the pin color shows the axis direction at a glance.
+    pixmap = QtGui.QPixmap(20, 20)
+    pixmap.setDevicePixelRatio(2.)
+    pixmap.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    painter.setPen(QtCore.Qt.NoPen)
+    painter.setBrush(QtGui.QColor(COLORS[axis]))
+    painter.drawRoundedRect(QtCore.QRectF(.5, 4, 9, 2) if axis == 'H' else QtCore.QRectF(4, .5, 2, 9), 1, 1)
+    painter.end()
+    return QtGui.QIcon(pixmap)
+
+
+def display_motion_enabled():
+    if sys.platform == 'win32':
+        import ctypes
+        enabled = ctypes.c_int()
+        # SPI_GETCLIENTAREAANIMATION is the Windows Accessibility setting.
+        if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
+            return bool(enabled.value)
+    return QtWidgets.QApplication.isEffectEnabled(QtCore.Qt.UI_General)
+
+
+class DisplayMenuReveal(QtCore.QObject):
+    """Unroll a native menu inside its final rectangle without replacing its event loop."""
+    def __init__(self, popup):
+        super().__init__(popup)
+        self.popup = popup
+        self.origin = 0
+        self.animation = QtCore.QVariantAnimation(self)
+        self.animation.setDuration(265)
+        self.animation.setEasingCurve(QtCore.QEasingCurve.OutQuart)
+        self.animation.setStartValue(0.)
+        self.animation.setEndValue(1.)
+        self.animation.valueChanged.connect(self.reveal)
+        self.animation.finished.connect(self.reset)
+        popup.installEventFilter(self)
+
+    def play(self, trigger):
+        self.reset()
+        if not display_motion_enabled() or self.popup.height() < 3:
+            return
+        center = trigger.mapToGlobal(trigger.rect().center())
+        self.origin = self.popup.mapFromGlobal(center).x()
+        self.opens_up = self.popup.geometry().bottom() <= center.y()
+        self.reveal(0.)
+        self.animation.start()
+
+    def reveal(self, progress):
+        width, height = self.popup.width(), self.popup.height()
+        spread = min(1., progress * 1.55)
+        left = round(max(0, self.origin - 10) * (1. - spread))
+        right = width - round(max(0, width - self.origin - 10) * (1. - spread))
+        visible_height = max(2, round(height * progress))
+        top = max(0, height - visible_height) if self.opens_up else 0
+        self.popup.setMask(QtGui.QRegion(left, top, max(1, right - left), visible_height))
+
+    def reset(self):
+        self.animation.stop()
+        self.popup.clearMask()
+
+    def eventFilter(self, watched, event):
+        if watched is self.popup and event.type() == QtCore.QEvent.Hide:
+            self.reset()
+        return False
+
+
 class CheckerPatternComboBox(QtWidgets.QComboBox):
-    """Keep the selector's dropdown affordance visible in Maya's dark theme."""
+    """Keep the native combo box keyboard and pointer behavior."""
     def paintEvent(self, event):
         super().paintEvent(event)
         option = QtWidgets.QStyleOptionComboBox()
@@ -36,40 +211,369 @@ class CheckerPatternComboBox(QtWidgets.QComboBox):
         rect = self.style().subControlRect(
             QtWidgets.QStyle.CC_ComboBox, option,
             QtWidgets.QStyle.SC_ComboBoxArrow, self)
-        center = QtCore.QPointF(rect.center())
         painter = QtGui.QPainter(self)
-        painter.setRenderHint(QtGui.QPainter.Antialiasing)
-        color = '#9edbff' if self.underMouse() else '#cbd2da'
-        pen = QtGui.QPen(QtGui.QColor(color if self.isEnabled() else '#888888'), 1.8)
-        pen.setCapStyle(QtCore.Qt.RoundCap)
-        pen.setJoinStyle(QtCore.Qt.RoundJoin)
-        painter.setPen(pen)
-        painter.drawPolyline(QtGui.QPolygonF([
-            center + QtCore.QPointF(-4, -2),
-            center + QtCore.QPointF(0, 2),
-            center + QtCore.QPointF(4, -2)]))
+        draw_display_chevron(painter, QtCore.QPointF(rect.center()), self.isEnabled())
+        painter.end()
 
 
-class DisplayDisclosureButton(QtWidgets.QPushButton):
-    def __init__(self, text, action):
+class DisplayComboBox(CheckerPatternComboBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._display_popup = None
+        self._display_reveal = None
+        self.display_feedback = DisplayButtonFeedback(self)
+
+    def showPopup(self):
+        super().showPopup()
+        popup = self.view().window()
+        if popup is self.window() or not popup.isVisible():
+            return
+        if self._display_popup is not popup:
+            self._display_popup = popup
+            palette = popup.palette()
+            palette.setColor(QtGui.QPalette.Window, QtGui.QColor('#242424'))
+            popup.setPalette(palette)
+            popup.setAutoFillBackground(True)
+            self._display_reveal = DisplayMenuReveal(popup)
+        self._display_reveal.play(self)
+        self.display_feedback.release()
+
+
+def draw_display_chevron(painter, center, enabled=True):
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    pen = QtGui.QPen(QtGui.QColor('#cbd2da' if enabled else '#888888'), 1.4)
+    pen.setCapStyle(QtCore.Qt.RoundCap)
+    pen.setJoinStyle(QtCore.Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.drawPolyline(QtGui.QPolygonF([
+        center + QtCore.QPointF(-3, -1.5),
+        center + QtCore.QPointF(0, 1.5),
+        center + QtCore.QPointF(3, -1.5)]))
+
+
+class DisplayButtonFeedback(QtWidgets.QGraphicsEffect):
+    """Compress the painted control while leaving its Qt hit target in place."""
+    def __init__(self, button):
+        super().__init__(button)
+        self.button = button
+        self.scale = self.target = 1.
+        self.releasing = False
+        self.animation = QtCore.QVariantAnimation(self)
+        self.animation.valueChanged.connect(self.set_scale)
+        self.animation.finished.connect(self.finish)
+        self.setEnabled(False)
+        button.setGraphicsEffect(self)
+        button.display_feedback = self
+        if isinstance(button, QtWidgets.QAbstractButton):
+            button.pressed.connect(self.press)
+            button.released.connect(self.release)
+        button.installEventFilter(self)
+
+    def animate(self, target, duration, easing):
+        self.animation.stop()
+        self.animation.setDuration(duration)
+        self.animation.setEasingCurve(easing)
+        self.animation.setStartValue(self.scale)
+        self.animation.setEndValue(target)
+        self.animation.start()
+
+    def set_scale(self, scale):
+        self.scale = scale
+        self.update()
+
+    def press(self):
+        if display_motion_enabled():
+            self.releasing = False
+            self.setEnabled(True)
+            # Cap the shrink near 4 px so wide buttons press in instead of collapsing.
+            self.target = 1. - min(.075, 4. / max(1, self.button.width()))
+            self.animate(self.target, 105, QtCore.QEasingCurve.OutQuint)
+
+    def tapping(self):
+        # True until the press has travelled two thirds of the way to its target.
+        return self.isEnabled() and self.scale > self.target + (1. - self.target) / 3.
+
+    def release(self):
+        if not self.isEnabled() or self.releasing:
+            return
+        self.releasing = True
+        if self.animation.state() != QtCore.QAbstractAnimation.Running:
+            self.finish()
+
+    def finish(self):
+        if self.scale == 1.:
+            self.setEnabled(False)
+        elif self.releasing:
+            self.animate(1., 180, QtCore.QEasingCurve.OutQuint)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind == QtCore.QEvent.Hide or (kind == QtCore.QEvent.EnabledChange and not watched.isEnabled()):
+            self.animation.stop()
+            self.set_scale(1.)
+            self.setEnabled(False)
+        elif isinstance(watched, QtWidgets.QComboBox):
+            if kind == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
+                self.press()
+            elif kind in (QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.FocusOut):
+                self.release()
+        return False
+
+    def draw(self, painter):
+        # QWidget sources can paint straight into the backing store, bypassing
+        # the painter transform used by drawSource. Scale the rendered pixels.
+        pixmap = self.sourcePixmap()
+        if pixmap.isNull():
+            return
+        bounds = self.sourceBoundingRect()
+        target = QtCore.QRectF(0, 0, bounds.width() * self.scale, bounds.height() * self.scale)
+        target.moveCenter(bounds.center() + QtCore.QPointF(0., 12. * (1. - self.scale)))
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        painter.drawPixmap(target, pixmap, QtCore.QRectF(pixmap.rect()))
+        painter.restore()
+
+
+class DisplayCardBody(QtWidgets.QWidget):
+    def __init__(self, card):
+        super().__init__(card)
+        self.card = card
+        self.active_state = None
+        self.opacity = QtWidgets.QGraphicsOpacityEffect(self)
+        self.opacity.setEnabled(False)
+        self.opacity.setOpacity(1.)
+        self.setGraphicsEffect(self.opacity)
+        self.animation = QtCore.QPropertyAnimation(self.opacity, b'opacity', self)
+        self.animation.setDuration(235)
+        self.animation.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self.animation.finished.connect(self.finish)
+
+    def set_active(self, active):
+        if self.active_state == active:
+            return
+        self.active_state = active
+        self.setEnabled(active)
+        self.card.setProperty('displayOff', not active)
+        self.card.style().unpolish(self.card)
+        self.card.style().polish(self.card)
+        self.card.update()
+        target = 1. if active else .37
+        self.animation.stop()
+        self.opacity.setEnabled(True)
+        if self.isVisible() and display_motion_enabled():
+            self.animation.setStartValue(self.opacity.opacity())
+            self.animation.setEndValue(target)
+            self.animation.start()
+        else:
+            self.opacity.setOpacity(target)
+            self.finish()
+
+    def finish(self):
+        self.opacity.setEnabled(self.opacity.opacity() < 1.)
+
+
+def configure_height_animation(animation, start, end, duration):
+    # Changing a stopped QVariantAnimation also changes its value. Only
+    # running frames should reach the layout.
+    blocked = animation.blockSignals(True)
+    try:
+        animation.setDuration(duration)
+        animation.setStartValue(start)
+        animation.setEndValue(end)
+    finally:
+        animation.blockSignals(blocked)
+
+
+class TexelResultReveal(QtWidgets.QFrame):
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.setObjectName('texelDensityResults')
+        self.body = QtWidgets.QVBoxLayout(self)
+        self.body.setContentsMargins(4, 4, 4, 4)
+        self.body.setSpacing(3)
+        self.animation = QtCore.QVariantAnimation(self)
+        self.animation.setEasingCurve(QtCore.QEasingCurve.OutQuart)
+        self.animation.valueChanged.connect(self.apply_height)
+        self.animation.finished.connect(self.finish)
+        self.snapshot = None
+        self.hide()
+
+    def apply_height(self, height):
+        self.setFixedHeight(height)
+        self.resize_popup()
+
+    def resize_popup(self):
+        if self.parentWidget() is not None and self.parentWidget().isVisible():
+            self.window.reflow_palette(self)
+
+    def finish(self):
+        if self.snapshot is not None:
+            self.snapshot.hide()
+            self.snapshot.deleteLater()
+            self.snapshot = None
+        self.setVisible(self.body.count() > 0)
+        self.setMinimumHeight(0)
+        self.setMaximumHeight(16777215)
+        self.resize_popup()
+
+    def sync_rows(self):
+        # Analysis refreshes the same rows during UV edits. Only animate an
+        # empty-to-populated transition so the results stay stable while editing.
+        for index in range(self.body.count()):
+            row = self.body.itemAt(index).widget()
+            for button in row.findChildren(QtWidgets.QPushButton):
+                if not hasattr(button, 'display_feedback'):
+                    DisplayButtonFeedback(button)
+        parent = self.parentWidget()
+        if self.body.count() and self.isHidden() and display_motion_enabled() and parent and parent.isVisible():
+            configure_height_animation(self.animation, 0, self.sizeHint().height(), 310)
+            self.setFixedHeight(0)
+            self.show()
+            self.resize_popup()
+            self.animation.start()
+        elif self.snapshot is None and self.animation.state() != QtCore.QAbstractAnimation.Running:
+            self.finish()
+
+    def clear(self, clear_results):
+        if not self.isVisible() or not self.body.count() or not display_motion_enabled():
+            clear_results()
+            return
+        self.animation.stop()
+        height = self.height()
+        if self.snapshot is not None:
+            self.snapshot.hide()
+            self.snapshot.deleteLater()
+        image = self.grab()
+        self.snapshot = QtWidgets.QLabel(self)
+        self.snapshot.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.snapshot.setPixmap(image)
+        self.snapshot.setGeometry(self.rect())
+        self.snapshot.show()
+        self.snapshot.raise_()
+        self.setFixedHeight(height)
+        clear_results()
+        configure_height_animation(self.animation, height, 0, 180)
+        self.animation.start()
+
+
+def texel_color_icon():
+    pixels = QtGui.QPixmap(30, 30)
+    pixels.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(pixels)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    gradient = QtGui.QConicalGradient(QtCore.QPointF(15, 15), 45)
+    for index, color in enumerate(('#ef6e8d', '#a87cf5', '#64a7ed', '#6bd7a3', '#efcf68', '#fa8966', '#ef6e8d')):
+        gradient.setColorAt(index / 6, QtGui.QColor(color))
+    painter.setPen(QtCore.Qt.NoPen)
+    painter.setBrush(gradient)
+    painter.drawRoundedRect(QtCore.QRectF(1, 1, 28, 28), 7, 7)
+    painter.end()
+    pixels.setDevicePixelRatio(2.)
+    icon = QtGui.QIcon(pixels)
+    gray = QtGui.QPixmap(30, 30)
+    gray.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(gray)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    painter.setPen(QtCore.Qt.NoPen)
+    painter.setBrush(QtGui.QColor('#b0b0b0'))
+    painter.drawRoundedRect(QtCore.QRectF(1, 1, 28, 28), 7, 7)
+    painter.end()
+    gray.setDevicePixelRatio(2.)
+    icon.addPixmap(gray, QtGui.QIcon.Disabled)
+    return icon
+
+
+class DisplaySwitch(QtWidgets.QCheckBox):
+    def __init__(self, text, *, chip=False, compact=False):
         super().__init__(text)
-        from uv_straight_icons import icon
-        self.setCheckable(True)
-        self.setIconSize(QtCore.QSize(16, 16))
-        self.setIcon(icon(action))
-        self.setStyleSheet(
-            'QPushButton {background:#4b4b4b;border-radius:7px;padding:4px 23px;}'
-            'QPushButton:hover {background:#585858;}'
-            'QPushButton:checked {background:#cfe1dc;color:#17292b;}'
-            'QPushButton:checked:hover {background:#dcebe7;}')
+        self.chip = chip
+        self.compact = compact
+        self.position = 0.
+        self.setMinimumHeight(25 if chip else 20)
+        if chip:
+            self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+        self.animation = QtCore.QVariantAnimation(self)
+        self.animation.setDuration(145)
+        self.animation.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self.animation.valueChanged.connect(self.set_position)
+        self.toggled.connect(self.move_thumb)
+
+    def hitButton(self, point):
+        return self.rect().contains(point)
+
+    def set_position(self, value):
+        self.position = value
+        self.update()
+
+    def nextCheckState(self):
+        previous = self.thumb_position()
+        super().nextCheckState()
+        if display_motion_enabled() and self.isVisible() and previous != self.position:
+            self.animation.setStartValue(previous)
+            self.animation.setEndValue(float(self.isChecked()))
+            self.animation.start()
+
+    def thumb_position(self):
+        if self.animation.state() == QtCore.QAbstractAnimation.Running:
+            return self.position
+        return float(self.isChecked())
+
+    def move_thumb(self, checked):
+        self.animation.stop()
+        self.set_position(float(checked))
 
     def paintEvent(self, event):
-        super().paintEvent(event)
-        from uv_straight_icons import paint_icon
         painter = QtGui.QPainter(self)
-        expanded = self.isChecked()
-        paint_icon(painter, QtCore.QRectF(self.width()-22, (self.height()-14)*.5, 14, 14),
-                   'material_chevron_up' if expanded else 'material_chevron')
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtCore.Qt.NoPen)
+        bounds = QtCore.QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+        title_switch = bool(self.property('paletteTitleSwitch'))
+        # Packing switches sit flat in their card; only hover shows the hit area.
+        flat_chip = title_switch or bool(self.property('packingSwitch'))
+        if self.chip and (self.underMouse() or not flat_chip):
+            painter.setPen(QtGui.QColor('#424242' if self.underMouse() else '#242424'))
+            painter.setBrush(QtGui.QColor('#333333' if self.underMouse() else '#242424'))
+            painter.drawRoundedRect(bounds, 10, 10)
+        width = 23 if self.chip else 25 if self.compact else 28
+        track_x = self.width() - width - 4 if self.chip else 1
+        track = QtCore.QRectF(track_x, (self.height() - 15) / 2, width, 15)
+        position = self.thumb_position()
+        off, on = QtGui.QColor('#4e4e4e'), QtGui.QColor('#4b91ed')
+        track_color = QtGui.QColor.fromRgbF(
+            *[a + (b - a) * position for a, b in zip(off.getRgbF()[:3], on.getRgbF()[:3])])
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(track_color if self.isEnabled() else off)
+        painter.drawRoundedRect(track, 7.5, 7.5)
+        thumb_radius = 5.5 if self.isDown() else 6
+        thumb_x = track.left() + 7.5 + (width - 15) * position
+        painter.setBrush(QtGui.QColor('#ffffff' if self.isEnabled() else '#9e9e9e'))
+        painter.drawEllipse(QtCore.QPointF(thumb_x, track.center().y()), thumb_radius, thumb_radius)
+        text_left = 4 if self.chip else width + (6 if self.compact else 9)
+        text_right = track_x - 2 if self.chip else self.width()
+        text_rect = QtCore.QRectF(text_left, 0, max(0, text_right - text_left), self.height())
+        font = painter.font()
+        if title_switch:
+            font.setPixelSize(12)
+            font.setWeight(QtGui.QFont.DemiBold)
+        elif not self.chip and not self.compact:
+            font.setBold(True)
+        elif self.chip or self.compact:
+            text_width = QtGui.QFontMetrics(font).horizontalAdvance(self.text())
+            if text_width > text_rect.width():
+                pixels = QtGui.QFontInfo(font).pixelSize()
+                font.setPixelSize(max(9, int(pixels * text_rect.width() / text_width)))
+        painter.setFont(font)
+        text_color = '#b4b4b4' if title_switch else '#eeeeee'
+        painter.setPen(QtGui.QColor(text_color if self.isEnabled() and (self.chip or self.isChecked()) else '#a2a2a2'))
+        text = painter.fontMetrics().elidedText(self.text(), QtCore.Qt.ElideRight, int(text_rect.width()))
+        painter.drawText(text_rect, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
+        if self.hasFocus():
+            painter.setPen(QtGui.QColor('#83b5fb'))
+            painter.setBrush(QtCore.Qt.NoBrush)
+            focus = bounds if self.chip else track.adjusted(-1, -1, 1, 1)
+            painter.drawRoundedRect(focus, 8, 8)
         painter.end()
 
 
@@ -79,12 +583,13 @@ class DistortionScale(QtWidgets.QWidget):
     sliderReleased=QtCore.Signal()
     MINIMUM=.1;MAXIMUM=4.;DEFAULT=2.
     ACCESSIBLE_NAME='Distortion intensity'
-    LABELS=('Stretch','Neutral','Compress')
-    GRADIENT=((0,'#ff1408'),(.5,'#777777'),(1,'#1452ff'))
-    HANDLE_COLORS=('#f45749','#477bff')
+    LABELS=('Stretch','Compress')
+    GRADIENT=((0,'#dc5c56'),(.5,'#858086'),(1,'#5888ee'))
+    HANDLE_COLORS=('#c06a69','#7486c4')
     def __init__(self,parent=None):
         super().__init__(parent)
         self._value=self.DEFAULT;self._drag_side=None;self._keyboard_side=-1
+        self._keyboard_focus = False
         self.setFixedHeight(34);self.setMinimumWidth(120)
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Fixed)
         self.setFocusPolicy(QtCore.Qt.StrongFocus);self.setMouseTracking(True)
@@ -101,7 +606,7 @@ class DistortionScale(QtWidgets.QWidget):
     def tooltip_text(self,value):
         return ('Intensity: {:g}×. Drag either marker; the other mirrors it. Toward the ends is stronger. Arrow keys fine-tune.'.format(value))
     def step_value(self,direction):return self._value+direction*.05
-    def bar_rect(self):return QtCore.QRectF(1,1,max(1,self.width()-2),20)
+    def bar_rect(self):return QtCore.QRectF(1,22,max(1,self.width()-2),7)
     def handle_positions(self):
         bar=self.bar_rect()
         fraction=math.log(self._value/self.MINIMUM)/math.log(self.MAXIMUM/self.MINIMUM)
@@ -112,25 +617,50 @@ class DistortionScale(QtWidgets.QWidget):
         bar=self.bar_rect()
         fraction=max(0.,min(1.,side*(x-bar.center().x())/(bar.width()*.48)))
         return self.MINIMUM*(self.MAXIMUM/self.MINIMUM)**fraction
-    def paintEvent(self,event):
-        painter=QtGui.QPainter(self);painter.setRenderHint(QtGui.QPainter.Antialiasing)
-        bar=self.bar_rect();gradient=QtGui.QLinearGradient(bar.topLeft(),bar.topRight())
-        for position,color in self.GRADIENT:gradient.setColorAt(position,QtGui.QColor(color))
-        painter.setPen(QtGui.QColor('#555555'));painter.setBrush(gradient);painter.drawRect(bar)
-        font=painter.font();font.setPixelSize(11);painter.setFont(font);painter.setPen(QtGui.QColor('white'))
-        for n,text in enumerate(self.LABELS):
-            painter.drawText(QtCore.QRectF(bar.left()+n*bar.width()/len(self.LABELS),bar.top(),bar.width()/len(self.LABELS),bar.height()),QtCore.Qt.AlignCenter,text)
-        for index,point in enumerate(self.handle_positions()):
-            painter.setPen(QtGui.QPen(QtGui.QColor('#f4f4f4'),1.2))
-            painter.setBrush(QtGui.QColor(self.HANDLE_COLORS[index]))
-            painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(point.x(),18),
-                QtCore.QPointF(point.x()-5.5,30),QtCore.QPointF(point.x()+5.5,30)]))
-        if self.hasFocus():
-            painter.setPen(QtGui.QPen(QtGui.QColor('#b0c8d8'),1,QtCore.Qt.DotLine));painter.setBrush(QtCore.Qt.NoBrush)
-            painter.drawRect(QtCore.QRectF(self.rect()).adjusted(0,0,-1,-1))
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        bar = self.bar_rect()
+        gradient = QtGui.QLinearGradient(bar.topLeft(), bar.topRight())
+        for position, color in self.GRADIENT:
+            gradient.setColorAt(position, QtGui.QColor(color if self.isEnabled() else '#858585'))
+        painter.setPen(QtGui.QColor('#484848'))
+        painter.setBrush(gradient)
+        painter.drawRoundedRect(bar, 3.5, 3.5)
+        painter.setPen(QtGui.QPen(QtGui.QColor('#ededed'), 1.3))
+        painter.drawLine(bar.center() - QtCore.QPointF(0, 6), bar.center() + QtCore.QPointF(0, 6))
+        painter.setPen(QtGui.QColor('#b6b6b6'))
+        labels = QtCore.QRectF(0, 0, self.width(), 16)
+        painter.drawText(labels, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, self.LABELS[0])
+        painter.drawText(labels, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight, self.LABELS[1])
+        for index, point in enumerate(self.handle_positions()):
+            point.setY(bar.center().y())
+            engaged = self._drag_side == (-1 if index == 0 else 1)
+            radius = 7.5 if engaged else 6.5
+            painter.setPen(QtGui.QPen(QtGui.QColor('#f4f4f4'), 1.5))
+            painter.setBrush(QtGui.QColor(self.HANDLE_COLORS[index] if self.isEnabled() else '#898989'))
+            painter.drawEllipse(point, radius, radius)
+        if self.hasFocus() and self._keyboard_focus:
+            handle = self.handle_positions()[0 if self._keyboard_side < 0 else 1]
+            handle.setY(bar.center().y())
+            painter.setPen(QtGui.QPen(QtGui.QColor('#b6b6b6'), 1))
+            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.drawEllipse(handle, 8.5, 8.5)
         painter.end()
+
+    def focusInEvent(self, event):
+        self._keyboard_focus = event.reason() in (
+            QtCore.Qt.TabFocusReason, QtCore.Qt.BacktabFocusReason, QtCore.Qt.ShortcutFocusReason)
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.update()
+
     def mousePressEvent(self,event):
         if event.button()!=QtCore.Qt.LeftButton:return super().mousePressEvent(event)
+        self._keyboard_focus = False
         self.setFocus(QtCore.Qt.MouseFocusReason)
         self._drag_side=-1 if event.localPos().x()<self.bar_rect().center().x() else 1
         self._keyboard_side=self._drag_side
@@ -146,10 +676,12 @@ class DistortionScale(QtWidgets.QWidget):
         else:super().mouseReleaseEvent(event)
     def keyPressEvent(self,event):
         if event.key() in (QtCore.Qt.Key_Left,QtCore.Qt.Key_Right,QtCore.Qt.Key_Up,QtCore.Qt.Key_Down):
+            self._keyboard_focus = True
             step=(1 if event.key() in (QtCore.Qt.Key_Right,QtCore.Qt.Key_Up) else -1)
             if event.key() in (QtCore.Qt.Key_Left,QtCore.Qt.Key_Right):step*=self._keyboard_side
             self.setValue(self.step_value(step));event.accept()
         elif event.key() in (QtCore.Qt.Key_Home,QtCore.Qt.Key_End):
+            self._keyboard_focus = True
             self.setValue(self.MINIMUM if event.key()==QtCore.Qt.Key_Home else self.MAXIMUM);event.accept()
         else:super().keyPressEvent(event)
 
@@ -159,13 +691,15 @@ class TexelDensityScale(DistortionScale):
     MAXIMUM=100.;DEFAULT=1.
     ACCESSIBLE_NAME='Texel density contrast'
     LABELS=('Low density','High density')
-    GRADIENT=((0,'#123cff'),(.25,'#00dfff'),(.5,'#35ed42'),(.75,'#ffe100'),(1,'#ff3b0a'))
-    HANDLE_COLORS=('#477bff','#f45749')
+    GRADIENT=((0,'#1f61ff'),(.25,'#20d9c7'),(.5,'#74dc4b'),(.75,'#f5dd40'),(1,'#ff2119'))
+    HANDLE_COLORS=('#39da90','#e5dc3e')
     _reference_density=None
     def tooltip_text(self,value):
-        reference=('Green: {:.4f} px/unit at the start of analysis. '.format(self._reference_density)
-                   if self._reference_density is not None else 'Green: reference density. ')
-        return ('Contrast: {:g}×. Drag either marker; the other mirrors it. Farther from the center increases color differences. Arrow keys fine-tune. {}Blue/cyan: below reference. Yellow/red: above. Only colors change; density values and UVs are preserved.'.format(value,reference))
+        low_high=self._reference_density
+        reference=('Blue: {:.1f}, green: {:.1f}, red: {:.1f} px/unit at the start of analysis. '.format(
+                       low_high[0],math.sqrt(low_high[0]*low_high[1]),low_high[1])
+                   if low_high is not None else 'Blue: lowest density, green: middle, red: highest. ')
+        return ('Contrast: {:g}×. Drag either marker; the other mirrors it. Farther from the center pushes densities away from green. Arrow keys fine-tune. {}Only colors change; density values and UVs are preserved.'.format(value,reference))
     def setReferenceDensity(self,value):
         self._reference_density=value;self.setToolTip(self.tooltip_text(self._value))
     def handle_positions(self):
@@ -180,7 +714,7 @@ class TexelDensityScale(DistortionScale):
 class MapSizeSpinBox(QtWidgets.QSpinBox):
     """Power-of-two texture sizes, with short K labels and editable pixel values."""
     def __init__(self,parent=None):
-        super().__init__(parent);self.setRange(2,32768)
+        super().__init__(parent);self.setRange(256,8192)
     def nearest(self,value):
         value=max(self.minimum(),min(self.maximum(),int(value)))
         lower=1 << (value.bit_length()-1)
@@ -195,7 +729,64 @@ class MapSizeSpinBox(QtWidgets.QSpinBox):
         import re
         valid=bool(re.fullmatch(r'\d+(?:\.\d+)?[kK]?',text.strip()))
         return (QtGui.QValidator.Acceptable if valid else QtGui.QValidator.Intermediate,text,position)
-    def stepBy(self,steps):self.setValue(1 << max(1,min(15,self.value().bit_length()-1+steps)))
+    def stepBy(self,steps):self.setValue(self.value()*2.**steps)
+
+
+class MapSizeMenuButton(QtWidgets.QToolButton):
+    def __init__(self, spin):
+        super().__init__(spin)
+        self.setObjectName('displayMapSizeMenu')
+        self.setAccessibleName('Choose Map Size')
+        self.setToolTip('Choose a power-of-two map size')
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+        self.setFixedWidth(18)
+        self.menu_widget = QtWidgets.QMenu(self)
+        self.menu_widget.setStyleSheet(DISPLAY_MENU_STYLE)
+        self.menu_widget.aboutToShow.connect(self.sync)
+        self.setMenu(self.menu_widget)
+        self.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        for power in range(spin.minimum().bit_length() - 1, spin.maximum().bit_length()):
+            value = 1 << power
+            action = self.menu_widget.addAction(spin.textFromValue(value))
+            action.setCheckable(True)
+            action.setData(value)
+        self.menu_widget.triggered.connect(lambda action: spin.setValue(action.data()))
+        self.menu_widget.installEventFilter(self)
+        self.reveal = DisplayMenuReveal(self.menu_widget)
+
+    def sync(self):
+        spin = self.parentWidget()
+        self.menu_widget.setMinimumWidth(spin.width())
+        value = spin.value()
+        for action in self.menu_widget.actions():
+            action.setChecked(action.data() == value)
+
+    def eventFilter(self, watched, event):
+        if watched is self.menu_widget and event.type() == QtCore.QEvent.Show:
+            self.reveal.play(self)
+            if hasattr(self, 'display_feedback'):
+                self.display_feedback.release()
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QtGui.QPainter(self)
+        draw_display_chevron(painter, QtCore.QPointF(self.rect().center()), self.isEnabled())
+        painter.end()
+
+
+
+class DisplayMapSizeSpinBox(MapSizeSpinBox):
+    def __init__(self):
+        super().__init__()
+        self.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
+        self.setAccessibleName('Map Size')
+        self.lineEdit().setTextMargins(0, 0, 16, 0)
+        self.size_menu = MapSizeMenuButton(self)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.size_menu.setGeometry(self.width() - 20, 2, 18, self.height() - 4)
 
 
 class CompactDensitySpinBox(QtWidgets.QDoubleSpinBox):
@@ -653,18 +1244,165 @@ def section_pin_icon(pinned):
     return QtGui.QIcon(pixmap)
 
 
+class PaletteActionPaint(QtCore.QObject):
+    """Use the shared control style with the button's existing artwork."""
+    def eventFilter(self, button, event):
+        if event.type() != QtCore.QEvent.Paint:
+            return False
+        option = QtWidgets.QStyleOptionButton()
+        button.initStyleOption(option)
+        painter = QtWidgets.QStylePainter(button)
+        if button.property('leadingPaletteIcon'):
+            icon = button.icon()
+            option.icon = QtGui.QIcon()
+            painter.drawControl(QtWidgets.QStyle.CE_PushButton, option)
+            size = button.iconSize()
+            icon.paint(painter, QtCore.QRect(7, (button.height() - size.height()) // 2, size.width(), size.height()))
+        else:
+            painter.drawControl(QtWidgets.QStyle.CE_PushButton, option)
+        painter.end()
+        return True
+
+
+class PaletteRows(QtWidgets.QVBoxLayout):
+    def setGeometry(self, rect):
+        full = QtCore.QRect(rect)
+        full.setHeight(max(full.height(), self.sizeHint().height()))
+        super().setGeometry(full)
+
+
+def palette_card(parent, name, title=None):
+    card = QtWidgets.QFrame(parent)
+    card.setObjectName(name)
+    card.setProperty('displayCard', True)
+    layout = QtWidgets.QVBoxLayout(card)
+    layout.setContentsMargins(8, 8, 8, 9)
+    layout.setSpacing(CONTROL_SPACING)
+    if title:
+        heading = QtWidgets.QLabel(title)
+        heading.setObjectName('paletteCardTitle')
+        layout.addWidget(heading)
+    return card, layout
+
+
+def style_palette_action(button):
+    if hasattr(button, 'icon_action'):
+        from uv_straight_icons import icon
+        button.setIcon(icon(button.icon_action))
+        button.setIconSize(QtCore.QSize(16, 16))
+        button.palette_paint = PaletteActionPaint(button)
+        button.installEventFilter(button.palette_paint)
+    if not hasattr(button, 'display_feedback'):
+        DisplayButtonFeedback(button)
+
+
+class BackdropPlate(QtCore.QObject):
+    """Flat plate behind a group of controls, bleeding past it into the card padding."""
+    def __init__(self, target, card, bleed, radius):
+        super().__init__(target)
+        self.target, self.bleed = target, bleed
+        self.plate = QtWidgets.QFrame(card)
+        self.plate.setObjectName('backdropPlate')
+        self.plate.setStyleSheet('QFrame#backdropPlate {{ background: #1d1d1d; border: none; border-radius: {}px; }}'.format(radius))
+        self.plate.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.plate.lower()
+        # The target moves with its own parent too, which sends it no Move event.
+        for widget in (target, target.parentWidget()):
+            widget.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QtCore.QEvent.Move, QtCore.QEvent.Resize, QtCore.QEvent.Show):
+            origin = self.target.mapTo(self.plate.parentWidget(), QtCore.QPoint(0, 0))
+            b = self.bleed
+            self.plate.setGeometry(QtCore.QRect(origin, self.target.size()).adjusted(-b, -b, b, b))
+        return False
+
+
+class PaletteDisclosure(QtCore.QObject):
+    """Reveal controls in place so adjacent palette rows move with the content."""
+    def __init__(self, widget, window):
+        super().__init__(widget)
+        self.widget = widget
+        self.window = window
+        self.open = not widget.isHidden()
+        self.minimum_height = widget.minimumHeight()
+        self.maximum_height = widget.maximumHeight()
+        self.animation = QtCore.QVariantAnimation(self)
+        self.animation.setEasingCurve(QtCore.QEasingCurve.OutQuart)
+        self.animation.finished.connect(self.finish)
+        self.animation.valueChanged.connect(self.apply_height)
+
+    def resize_popup(self):
+        parent = self.widget.parentWidget()
+        if parent is not None and parent.isVisible():
+            self.window.reflow_palette(self.widget)
+
+    def apply_height(self, height):
+        self.widget.setFixedHeight(height)
+        self.resize_popup()
+
+    def set_open(self, opened):
+        if opened == self.open:
+            return
+        self.open = opened
+        height = 0
+        if not self.widget.isHidden():
+            if self.animation.state() == QtCore.QAbstractAnimation.Running:
+                height = self.widget.maximumHeight()
+            else:
+                height = max(self.minimum_height, min(self.widget.sizeHint().height(), self.maximum_height))
+        self.animation.stop()
+        parent = self.widget.parentWidget()
+        if not display_motion_enabled() or parent is None or not parent.isVisible():
+            self.finish()
+            return
+        target = max(1, self.widget.sizeHint().height()) if opened else 0
+        configure_height_animation(self.animation, height, target, 280 if opened else 165)
+        # Constrain before Show so Qt never lays out a full-height panel for one frame.
+        self.widget.setFixedHeight(height)
+        self.widget.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, not opened)
+        if opened:
+            self.widget.show()
+        self.resize_popup()
+        self.animation.start()
+
+    def finish(self):
+        self.widget.setVisible(self.open)
+        self.widget.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, False)
+        self.widget.setMinimumHeight(self.minimum_height)
+        self.widget.setMaximumHeight(self.maximum_height)
+        self.resize_popup()
+
+
+class CenteredSectionHeader(SectionHeader):
+    def paintEvent(self, event):
+        painter = QtWidgets.QStylePainter(self)
+        option = QtWidgets.QStyleOptionToolButton()
+        self.initStyleOption(option)
+        option.text = ''
+        painter.drawComplexControl(QtWidgets.QStyle.CC_ToolButton, option)
+        font = painter.font()
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor('#eeeeee'))
+        # The pin takes 24 px at the right. Center over the entire section.
+        painter.drawText(self.rect().adjusted(getattr(self, 'centering_space', 24), 0, 0, 0),
+                         QtCore.Qt.AlignCenter, self.text())
+        painter.end()
+
+
 class CollapsibleSection(QtWidgets.QFrame):
     """Compact category with persisted expansion state."""
     def __init__(self, title, key, expanded=True, parent=None):
         super().__init__(parent)
         self.setObjectName('section_' + key)
         self.setProperty('categoryCard', True)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Maximum)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.option = 'uvStraightSection_' + key
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        self.header = SectionHeader(self)
+        self.header = CenteredSectionHeader(self)
         self.header.setText(title)
         self.header.setCheckable(True)
         self.header.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
@@ -716,10 +1454,11 @@ class CollapsibleSection(QtWidgets.QFrame):
 
 class DisplayControls(QtCore.QObject):
     """Synchronize both palettes immediately after any menu changes display."""
-    def __init__(self, window, pins, distortion, intensity, wireframe, finished, update_timer=None):
+    def __init__(self, window, pins, distortion, intensity, wireframe, finished, update_timer=None, distortion_body=None):
         super().__init__(window)
         import uv_straight_native as native
         self.pins, self.distortion, self.intensity = pins, distortion, intensity
+        self.distortion_body = distortion_body
         self.wireframe = wireframe
         self.finished = finished
         self.update_timer=update_timer
@@ -758,6 +1497,8 @@ class DisplayControls(QtCore.QObject):
             else:
                 widget.setChecked(value)
             del blocker
+        if self.distortion_body is not None:
+            self.distortion_body.set_active(self.distortion.isChecked())
 
     def stop(self, *unused):
         import maya.api.OpenMaya as om
@@ -819,7 +1560,7 @@ def header_logo(parent):
     if not logo.isNull():
         ratio = parent.devicePixelRatioF()
         matte = QtGui.QImage(logo.size(), QtGui.QImage.Format_RGB32)
-        matte.fill(QtGui.QColor('#303030'))
+        matte.fill(QtGui.QColor('#262626'))
         painter = QtGui.QPainter(matte)
         painter.setCompositionMode(QtGui.QPainter.CompositionMode_Lighten)
         painter.drawImage(0, 0, logo)
@@ -831,19 +1572,37 @@ def header_logo(parent):
     return title
 
 
-class LanguageSelector(CheckerPatternComboBox):
+class LanguageSelector(DisplayComboBox):
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName('shellshifterLanguage')
-        self.setFixedSize(86, 24)
+        self.setFixedSize(63, 21)
         self.setToolTip('Tooltip language')
         self.setAccessibleName('Tooltip language')
-        self.setStyleSheet('QComboBox { background:#3c3c3c; padding:1px 6px; min-height:0; }'
+        self.setStyleSheet(DISPLAY_MENU_STYLE +
+                           'QComboBox#shellshifterLanguage { background:#1d1d1d; border:1px solid #333; border-radius:10px;'
+                           ' padding:1px 7px; min-height:0; }'
                            'QComboBox::down-arrow { image:none; }')
-        self.addItem('English', 'en')
-        self.addItem('Русский', 'ru')
+        self.view().setMinimumWidth(155)
+        self.addItem('Tooltips · English', 'en')
+        self.addItem('Подсказки · Русский', 'ru')
         self.setCurrentIndex(self.findData(ui_language.language()))
         self.activated.connect(self.select_language)
+
+    def initStyleOption(self, option):
+        super().initStyleOption(option)
+        if self.currentData() in ('en', 'ru'):
+            option.currentText = 'ENG' if self.currentData() == 'en' else 'РУС'
+
+    def paintEvent(self, event):
+        # The language code alone, centered: this selector draws no drop-down chevron.
+        painter = QtWidgets.QStylePainter(self)
+        option = QtWidgets.QStyleOptionComboBox()
+        self.initStyleOption(option)
+        text, option.currentText = option.currentText, ''
+        painter.drawComplexControl(QtWidgets.QStyle.CC_ComboBox, option)
+        painter.drawItemText(self.rect(), QtCore.Qt.AlignCenter, self.palette(), self.isEnabled(),
+                             text, QtGui.QPalette.ButtonText)
 
     def select_language(self, index):
         ui_language.change(self.itemData(index))
@@ -868,17 +1627,6 @@ class PopupTitleBar(QtWidgets.QWidget):
         row.setSpacing(2)
         row.addWidget(header_logo(self), 1)
         row.addWidget(LanguageSelector(self))
-        window.popup_pin = QtWidgets.QToolButton(self)
-        window.popup_pin.setObjectName('popupWindowPin')
-        window.popup_pin.setCheckable(True)
-        window.popup_pin.setFixedSize(24, 24)
-        window.popup_pin.setIconSize(QtCore.QSize(18, 18))
-        window.popup_pin.setIcon(section_pin_icon(False))
-        window.popup_pin.setToolTip('Pin the window to keep it open while working in Maya')
-        window.popup_pin.setAccessibleName('Pin popup window')
-        window.popup_pin.setCursor(QtCore.Qt.PointingHandCursor)
-        window.popup_pin.toggled.connect(window.set_popup_pinned)
-        row.addWidget(window.popup_pin)
         window.popup_close = QtWidgets.QToolButton(self)
         window.popup_close.setObjectName('popupWindowClose')
         window.popup_close.setText('×')
@@ -888,6 +1636,7 @@ class PopupTitleBar(QtWidgets.QWidget):
         window.popup_close.setCursor(QtCore.Qt.PointingHandCursor)
         window.popup_close.clicked.connect(window.close)
         row.addWidget(window.popup_close)
+        DisplayButtonFeedback(window.popup_close)
 
     def mousePressEvent(self, event):
         if event.button() == QtCore.Qt.LeftButton:
@@ -920,6 +1669,174 @@ class PopupTitleBar(QtWidgets.QWidget):
         super().mouseReleaseEvent(event)
 
 
+class PaletteScrollBar(QtWidgets.QScrollBar):
+    def paintEvent(self, event):
+        if self.maximum() > self.minimum():
+            super().paintEvent(event)
+
+
+class PaletteTail(QtWidgets.QWidget):
+    """Paint only the part of the outgoing palette below the incoming controls."""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.snapshot = QtGui.QPixmap()
+        self.opacity = 0.0
+        self.hide()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setOpacity(self.opacity)
+        painter.drawPixmap(0, -self.y(), self.snapshot)
+
+
+class PaletteHeight(QtCore.QObject):
+    """Size the scroll canvas independently of the animated viewport."""
+    def __init__(self, window, scroll, viewport, contents, row, rail):
+        super().__init__(window)
+        self.window = window
+        self.scroll = scroll
+        self.viewport = viewport
+        self.contents = contents
+        self.row = row
+        self.rail = rail
+        self.anchor = self.initial_screen = None
+        self.target_height = None
+        self.section_to_reveal = None
+        self.animating_category = False
+        self.pending = QtCore.QTimer(self)
+        self.pending.setSingleShot(True)
+        self.pending.timeout.connect(self.update_height)
+        self.animation = QtCore.QVariantAnimation(self)
+        self.animation.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self.animation.valueChanged.connect(self.apply_height)
+        self.animation.finished.connect(self.finish)
+        contents.installEventFilter(self)
+        viewport.installEventFilter(self)
+        self.outgoing = PaletteTail(viewport)
+
+    def capture_outgoing(self):
+        if self.window.popup_mode or not self.scroll.isVisible() or not display_motion_enabled():
+            return None
+        return self.viewport.grab()
+
+    def finish(self):
+        self.animating_category = False
+        self.clear_outgoing()
+        if not self.window.popup_mode:
+            self.apply_height(self.target_height)
+        self.reveal_category()
+        self.request()
+
+    def reveal_category(self):
+        section = self.section_to_reveal
+        if section is None:
+            return
+        bar = self.scroll.verticalScrollBar()
+        top = section.mapTo(self.contents, QtCore.QPoint()).y()
+        visible_bottom = top + min(section.height(), self.viewport.height())
+        if top < bar.value() or visible_bottom > bar.value() + self.viewport.height():
+            bar.setValue(top)
+        if self.animation.state() != QtCore.QAbstractAnimation.Running:
+            self.section_to_reveal = None
+
+    def clear_outgoing(self):
+        self.outgoing.hide()
+        self.outgoing.snapshot = QtGui.QPixmap()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QtCore.QEvent.LayoutRequest or (
+                event.type() == QtCore.QEvent.Resize and
+                event.oldSize().width() != event.size().width()):
+            self.request()
+        return False
+
+    def request(self):
+        if not self.pending.isActive():
+            self.pending.start(0)
+
+    def follow_layout(self):
+        self.pending.stop()
+        self.update_height(follow_content=True)
+
+    def fit_contents(self):
+        stack = self.contents.layout()
+        width = self.viewport.width()
+        height = max(stack.totalSizeHint().height(), stack.totalMinimumSize().height(),
+                     stack.totalHeightForWidth(width))
+        if self.contents.minimumHeight() != height:
+            self.contents.setMinimumHeight(height)
+        stack.activate()
+        return height
+
+    def update_height(self, follow_content=False, *, category_changed=False, outgoing=None):
+        window = self.window
+        natural_height = self.fit_contents()
+        if window.popup_mode:
+            root = window.layout()
+            margins = root.contentsMargins()
+            screen = self.initial_screen if self.anchor is not None else window.screen()
+            available = screen.availableGeometry()
+            desired = (max(natural_height, self.rail.sizeHint().height()) +
+                       window.popup_titlebar.minimumHeight() + root.spacing() +
+                       margins.top() + margins.bottom())
+            target = min(max(220, desired), max(220, available.height() - 24))
+            start = window.height()
+            visible_target = target
+        else:
+            target = max(1, natural_height)
+            start = self.scroll.height()
+            visible_target = min(target, self.row.geometry().height())
+
+        running = self.animation.state() == QtCore.QAbstractAnimation.Running
+        if running and self.animating_category and not category_changed:
+            # Keep the tab transition uninterrupted when a disclosure is also moving.
+            return
+        if target == self.target_height and not (follow_content and running):
+            return
+        self.target_height = target
+        self.animation.stop()
+        self.animating_category = False
+        self.clear_outgoing()
+        delta = abs(visible_target - start)
+        if (self.anchor is not None or not window.isVisible() or
+                not display_motion_enabled() or delta <= 2 or
+                (follow_content and not category_changed)):
+            self.apply_height(target)
+            return
+
+        self.animating_category = category_changed
+        if outgoing is not None and visible_target < start:
+            # Clip the outgoing tail below the incoming controls as the viewport retracts.
+            self.outgoing.snapshot = outgoing
+            self.outgoing.setGeometry(0, visible_target, self.viewport.width(),
+                                      start - visible_target)
+            self.outgoing.opacity = 0.8
+            self.outgoing.show()
+            self.outgoing.raise_()
+        configure_height_animation(self.animation, start, visible_target,
+                                   260 if visible_target > start else 195)
+        self.animation.start()
+
+    def apply_height(self, height):
+        window = self.window
+        if not window.popup_mode:
+            self.scroll.setMaximumHeight(height)
+            if self.outgoing.isVisible():
+                progress = self.animation.currentTime() / self.animation.duration()
+                self.outgoing.opacity = max(0.0, 0.8 - progress * 1.3)
+                self.outgoing.update()
+            return
+        position = self.anchor if self.anchor is not None else window.pos()
+        screen = self.initial_screen if self.anchor is not None else window.screen()
+        self.anchor = None
+        available = screen.availableGeometry()
+        width = window.width()
+        x = max(available.left(), min(position.x(), available.right() - width + 1))
+        y = max(available.top(), min(position.y(), available.bottom() - height + 1))
+        window.setGeometry(x, y, width, height)
+
+
 class PopupWindow(QtWidgets.QDialog):
     """Lightweight popup shell; it must never create a Maya workspace control."""
     def __init__(self, parent=None):
@@ -927,48 +1844,6 @@ class PopupWindow(QtWidgets.QDialog):
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
         self.setAttribute(QtCore.Qt.WA_NoMouseReplay)
         self.setAutoFillBackground(False)
-        self.popup_pinned = False
-        self.popup_flag_change = False
-        # Qt 5 can immediately dismiss a native popup opened from Maya's
-        # viewport shortcut. Keep a tool window and dismiss on outside clicks.
-        self.transient_popup_type = QtCore.Qt.Tool
-        QtWidgets.QApplication.instance().installEventFilter(self)
-
-    def eventFilter(self, watched, event):
-        if (event.type() == QtCore.QEvent.MouseButtonPress and self.isVisible()
-                and not self.popup_pinned
-                and QtWidgets.QApplication.activePopupWidget() is None
-                and QtWidgets.QApplication.activeModalWidget() is None
-                and not self.rect().contains(self.mapFromGlobal(event.globalPos()))):
-            self.close()
-        return False
-
-    def set_popup_pinned(self, pinned):
-        pinned = bool(pinned)
-        if pinned == self.popup_pinned:
-            return
-        position, size, visible = self.pos(), self.size(), self.isVisible()
-        self.popup_pinned = pinned
-        with signals_blocked(self.popup_pin):
-            self.popup_pin.setChecked(pinned)
-        self.popup_pin.setIcon(section_pin_icon(pinned))
-        self.popup_pin.setToolTip('Unpin the window to close it when clicking outside' if pinned else
-                                  'Pin the window to keep it open while working in Maya')
-        # Changing native window type temporarily hides it. This is not a close:
-        # cooperative checks must keep running through the hide/show sequence.
-        self.popup_flag_change = True
-        try:
-            kind = QtCore.Qt.Tool if pinned else self.transient_popup_type
-            self.setWindowFlags(kind | QtCore.Qt.FramelessWindowHint |
-                                QtCore.Qt.NoDropShadowWindowHint)
-            self.resize(size)
-            self.move(position)
-            if visible:
-                self.show()
-                self.raise_()
-                self.activateWindow()
-        finally:
-            self.popup_flag_change = False
 
     def move_popup(self, position, cursor=None):
         screen = QtGui.QGuiApplication.screenAt(cursor if cursor is not None else position)
@@ -980,8 +1855,6 @@ class PopupWindow(QtWidgets.QDialog):
 
     def keyPressEvent(self, event):
         if event.key() == QtCore.Qt.Key_Escape:
-            if not self.popup_pinned:
-                self.close()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -992,9 +1865,12 @@ class PopupWindow(QtWidgets.QDialog):
         painter.fillRect(self.rect(),QtCore.Qt.transparent)
         painter.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
-        painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(QtGui.QColor('#303030'))
-        painter.drawRoundedRect(QtCore.QRectF(self.rect()),14,14)
+        painter.setPen(QtGui.QColor('#383838'))
+        painter.setBrush(QtGui.QColor('#262626'))
+        painter.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(.5,.5,-.5,-.5),14,14)
+        if hasattr(self, 'popup_titlebar'):
+            divider_y = self.popup_titlebar.geometry().bottom() + 3
+            painter.drawLine(6, divider_y, self.width() - 7, divider_y)
         painter.end()
 
     def stop(self, *unused):
@@ -1027,7 +1903,6 @@ class PopupWindow(QtWidgets.QDialog):
         global _popup
         if _popup is self:
             _popup = None
-        QtWidgets.QApplication.instance().removeEventFilter(self)
         self.stop()
         super().closeEvent(event)
 
@@ -1154,7 +2029,8 @@ def _build_window(popup):
     from uv_straight_icons import menu_image
     spin_up_image=menu_image('spin_up');spin_down_image=menu_image('spin_down')
     window.setStyleSheet(
-        'QDialog, QWidget#categoryContents { background: #303030; }'
+        'QWidget { font-size: 12px; }'  # One text size in every section (2026-12-17).
+        'QDialog, QWidget#categoryContents, QWidget#uvStraightQtWindow { background: #262626; }'
         'QFrame[categoryCard="true"] { background: #383838; border: 0; border-radius: 14px; }'
         'QFrame[categoryCard="true"][dragSource="true"] { background: #414b55; border: 1px solid #a7cbed; }'
         'QWidget#sectionBody { background: transparent; }'
@@ -1189,41 +2065,81 @@ def _build_window(popup):
         'QPushButton:disabled { background: #414141; color: #888888; }'
         'QToolButton { background: transparent; color: #eeeeee; border: 0; padding: 4px; }'
         'QToolButton#categoryHeader { text-align: left; padding-left: 12px; }'
-        'QToolButton#popupWindowPin, QToolButton#popupWindowClose { border-radius: 12px; padding: 0; }'
-        'QToolButton#popupWindowClose { border-radius: 14px; font-size: 22px; }'
-        'QToolButton#popupWindowPin:hover, QToolButton#popupWindowClose:hover { background: #525252; }'
-        'QToolButton#popupWindowPin:checked { background: #494949; }'
+        'QToolButton#popupWindowClose { border-radius: 14px; padding: 0; font-size: 22px; }'
+        'QToolButton#popupWindowClose:hover { background: #525252; }'
         'QToolButton#categoryIcon { border-radius: 5px; }'
         'QToolButton#categoryIcon:hover { background: #454545; }'
-        'QToolButton#categoryIcon:checked { background: #486080; }'
-        'QScrollArea { border: 0; background: transparent; }')
+        'QToolButton#categoryIcon:checked { background: #303030; border:1px solid #5a5a5a; }'
+        'QToolButton#categoryIcon[categoryActive="true"] { background: #2d405c; border:1px solid #5576a6; }'
+        'QToolButton#categoryIcon:focus { border:1px solid #96bbef; }'
+        'QToolButton#categoryIcon:pressed { background:#38537a; }'
+        'QScrollArea { border: 0; background: transparent; }'
+        'QScrollBar:vertical { background: #262626; border: 0; width: 7px; margin: 0; }'
+        'QScrollBar::handle:vertical { background: #535353; border-radius: 3px; min-height: 24px; }'
+        'QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical { height: 0; }'
+        'QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background: transparent; }')
     root = QtWidgets.QVBoxLayout(window)
     root.setContentsMargins(6, 6, 6, 6)
     if popup:
+        root.setSpacing(6)
         window.popup_titlebar = PopupTitleBar(window)
         root.addWidget(window.popup_titlebar)
     else:
         header = QtWidgets.QHBoxLayout()
-        header.setContentsMargins(3, 0, 1, 0)
+        header.setContentsMargins(8, 0, 8, 3)
         header.addWidget(header_logo(window), 1)
         header.addWidget(LanguageSelector(window))
         root.addLayout(header)
     scroll = QtWidgets.QScrollArea()
+    # Keep a Python-owned viewport wrapper across Maya's Qt5 dock reparenting.
+    viewport = QtWidgets.QWidget(scroll)
+    viewport.setObjectName('qt_scrollarea_viewport')
+    scroll.setViewport(viewport)
     scroll.setWidgetResizable(True)
     scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+    # Reserve the gutter even when the last row fits, so control widths never jump.
+    scroll.setVerticalScrollBar(PaletteScrollBar(QtCore.Qt.Vertical, scroll))
+    scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn)
     category_row = QtWidgets.QHBoxLayout()
     category_row.setSpacing(5)
     root.addLayout(category_row, 1)
     rail = QtWidgets.QVBoxLayout()
     rail.setSpacing(3)
     category_row.addLayout(rail)
-    category_row.addWidget(scroll, 1)
+    # Maya owns the dock size. Animate its inner viewport while leaving the icon rail anchored.
+    if popup:
+        category_row.addWidget(scroll, 1)
+    else:
+        column = QtWidgets.QVBoxLayout()
+        column.setSpacing(0)
+        scroll.setMinimumHeight(1)
+        column.addWidget(scroll, 1)
+        column.addStretch()
+        category_row.addLayout(column, 1)
     contents = QtWidgets.QWidget()
     contents.setObjectName('categoryContents')
     scroll.setWidget(contents)
     stack = QtWidgets.QVBoxLayout(contents)
-    stack.setContentsMargins(0, 0, 0, 0)
+    stack.setContentsMargins(0, 0, 0, 4)
     stack.setSpacing(4)
+
+    def reflow_palette(widget):
+        # Propagate size hints in the animation frame, before Qt can compress
+        # the existing rows into the previous frame's content height.
+        parent = widget.parentWidget()
+        while parent is not None and parent is not contents:
+            layout = parent.layout()
+            if layout is not None:
+                layout.invalidate()
+            parent.updateGeometry()
+            parent = parent.parentWidget()
+        if parent is None:
+            return
+        stack.invalidate()
+        if hasattr(window, 'palette_height'):
+            window.palette_height.follow_layout()
+
+    window.reflow_palette = reflow_palette
     window.sections = {}
     window.category_buttons = {}
     legacy_categories={'align':'unwrap','pins':'unwrap','checker':'display','texel':'display','done':'display'}
@@ -1304,7 +2220,11 @@ def _build_window(popup):
     window.clear_menu_messages=clear_menu_messages
     def select_category(key):
         key=legacy_categories.get(key,key)  # Existing shortcuts/preferences.
-        if key!=getattr(window,'active_category',None):clear_menu_messages()
+        changed = key != getattr(window, 'active_category', None)
+        height = getattr(window, 'palette_height', None)
+        outgoing = height.capture_outgoing() if changed and height is not None else None
+        if changed:
+            clear_menu_messages()
         window.section_drag.cancel()
         if key == 'packing' and hasattr(window, 'packing_refresh'):
             window.packing_refresh()
@@ -1317,27 +2237,51 @@ def _build_window(popup):
             section.header.setChecked(selected)
             section.header.blockSignals(False)
             section.set_expanded(selected, save=False)
-            window.category_buttons[name].setChecked(selected)
+            category = window.category_buttons[name]
+            category.setChecked(selected)
+            active = name == key
+            if category.property('categoryActive') != active:
+                category.setProperty('categoryActive', active)
+                category.style().unpolish(category)
+                category.style().polish(category)
+                category.update()
         window.active_category = key
         cmds.optionVar(stringValue=('uvStraightActiveCategory', key))
         apply_section_order()
         import uv_straight_native as native
         native.ensure_viewport_colors()
-        if popup and hasattr(window, 'adjust_popup_size'):
-            QtCore.QTimer.singleShot(0, window.adjust_popup_size)
+        if height is not None:
+            if changed:
+                height.section_to_reveal = window.sections.get(key)
+                if height.section_to_reveal is None:
+                    scroll.verticalScrollBar().setValue(0)
+            height.update_height(category_changed=changed, outgoing=outgoing)
+            if changed:
+                height.reveal_category()
     window.select_category = select_category
+    def activate_category(key):
+        select_category('' if window.active_category == key else key)
+
     for key, icon in window.category_buttons.items():
         window.sections[key].pin.toggled.connect(
             lambda checked=False: select_category(window.active_category))
-        icon.clicked.connect(lambda checked=False, key=key: select_category(key if window.category_buttons[key].isChecked() else ''))
-        window.sections[key].header.clicked.connect(lambda checked=False, key=key: select_category(key if window.sections[key].header.isChecked() else ''))
+        icon.clicked.connect(lambda checked=False, key=key: activate_category(key))
+        window.sections[key].header.clicked.connect(lambda checked=False, key=key: activate_category(key))
     saved_category = cmds.optionVar(query='uvStraightActiveCategory') if cmds.optionVar(exists='uvStraightActiveCategory') else 'unwrap'
     select_category(saved_category if saved_category in window.sections or saved_category in ('',*legacy_categories) else 'unwrap')
-    done_group = QtWidgets.QWidget(window)
-    done_group.setObjectName('displayFinishedGroup')
-    layout = QtWidgets.QVBoxLayout(done_group)
-    layout.setContentsMargins(0,0,0,0)
-    layout.setSpacing(CONTROL_SPACING)
+    def unwrap_card(title, name):
+        card = QtWidgets.QFrame(window)
+        card.setObjectName(name)
+        card.setProperty('displayCard', True)
+        content = QtWidgets.QVBoxLayout(card)
+        content.setContentsMargins(8, 8, 8, 9)
+        content.setSpacing(CONTROL_SPACING)
+        heading = QtWidgets.QLabel(title)
+        heading.setObjectName('unwrapCardTitle')
+        content.addWidget(heading)
+        return card, content
+
+    done_group, layout = unwrap_card("Done UVs", 'unwrapDoneGroup')
     from uv_straight_actions import register_button
     window.shortcut_actions = {}
     def label(text):
@@ -1353,7 +2297,12 @@ def _build_window(popup):
             # Let Qt finish button delivery before Maya replaces UV/DG data.
             # Native Unfold may pump paint events while it is solving.
             from uv_straight_menu import after_menu_interaction
-            after_menu_interaction(partial(uv._run, callback))
+            feedback = getattr(item, 'display_feedback', None)
+            # Let a quick tap paint its compression before a Maya command can
+            # occupy the UI thread. Held clicks have already shown that frame.
+            delay = 44 if feedback is not None and feedback.tapping() else 0
+            after_menu_interaction(partial(uv._run, callback), palette=window if popup else None,
+                                   delay=delay)
         item.clicked.connect(invoke)
         register_button(window, text, callback)
         if color:
@@ -1363,15 +2312,14 @@ def _build_window(popup):
     done_row = QtWidgets.QHBoxLayout()
     layout.addLayout(done_row)
     from uv_straight_icons import icon as action_icon
-    mark_done_button = button("Mark Done UV's", partial(uv.mark_done, True), done_row, compact=True)
+    mark_done = partial(uv.mark_done, True)
+    mark_done_button = button("Mark Done UVs", mark_done, done_row, compact=True)
+    window.shortcut_actions['done'] = mark_done
     mark_done_button.setToolTip(
         'Mark selected meshes as done. Show Done displays them in green. The mark is saved in the scene.')
     clear_done_button = button('Clear Done', partial(uv.mark_done, False), done_row, compact=True)
     clear_done_button.setToolTip(
         'Clear done marks and hide the yellow Originals highlight on selected meshes. This is saved with the scene.')
-    for control, action in ((mark_done_button, 'done'), (clear_done_button, 'done_clear')):
-        control.setIcon(action_icon(action))
-        control.setIconSize(QtCore.QSize(16, 16))
     import uv_straight_checker as checker
     checker_group=QtWidgets.QWidget(window)
     checker_group.setObjectName('displayCheckerGroup')
@@ -1379,16 +2327,19 @@ def _build_window(popup):
     layout.setAlignment(QtCore.Qt.AlignTop)
     style_row = QtWidgets.QHBoxLayout()
     layout.addLayout(style_row)
-    style_row.addWidget(QtWidgets.QLabel('Pattern'))
-    checker_style = CheckerPatternComboBox()
+    pattern_label = QtWidgets.QLabel('Pattern')
+    pattern_label.setProperty('displayFieldLabel', True)
+    style_row.addWidget(pattern_label)
+    checker_style = DisplayComboBox()
     checker_style.setObjectName('checkerStyle')
     checker_style.setMinimumWidth(0)
     checker_style.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Fixed)
-    checker_style.setStyleSheet(
-        'QComboBox#checkerStyle { padding-right: 28px; }'
+    checker_style.setStyleSheet(DISPLAY_MENU_STYLE +
+        'QComboBox#checkerStyle { padding-right: 17px; }'
         'QComboBox#checkerStyle::drop-down { width: 24px; }'
         'QComboBox#checkerStyle::down-arrow { image: none; }')
-    checker_style.setIconSize(QtCore.QSize(24,24))
+    checker_style.setIconSize(QtCore.QSize(15, 15))
+    pattern_label.setBuddy(checker_style)
     style_row.addWidget(checker_style, 1)
     checker_style.setToolTip('Change the checker texture while preserving checker density.')
     def sync_checker_style(style):
@@ -1424,12 +2375,19 @@ def _build_window(popup):
     window.checker_add_button=checker_add
     checker_row = QtWidgets.QHBoxLayout()
     layout.addLayout(checker_row)
-    checker_row.addWidget(QtWidgets.QLabel('Tiling'))
+    tiling_label = QtWidgets.QLabel('Tiling')
+    tiling_label.setProperty('displayFieldLabel', True)
+    tiling_label.setMinimumWidth(pattern_label.sizeHint().width())
+    checker_row.addWidget(tiling_label)
     tiles = QtWidgets.QDoubleSpinBox()
+    tiles.setAccessibleName('Checker tiling')
+    tiling_label.setBuddy(tiles)
     tiles.setRange(1.,4096.)
     tiles.setDecimals(1)
     tiles.setValue(16.)
+    tiles.setFixedWidth(64)
     checker_row.addWidget(tiles)
+
     def set_tiles():
         uv._run(lambda: checker.resize(tiles=tiles.value()))
     tiles.editingFinished.connect(set_tiles)
@@ -1442,17 +2400,7 @@ def _build_window(popup):
     layout.addLayout(checker_buttons)
     button('Apply Checker', lambda: checker.apply(tiles.value(), checker_style.currentData()), checker_buttons,compact=True)
     button('Remove Checker', checker.remove, checker_buttons,compact=True)
-    pins_group=QtWidgets.QWidget(window)
-    pins_group.setObjectName('unwrapPinsGroup')
-    pins_layout=QtWidgets.QVBoxLayout(pins_group)
-    pins_layout.setContentsMargins(0,0,0,0);pins_layout.setSpacing(CONTROL_SPACING)
-    pins_heading=QtWidgets.QHBoxLayout();pins_heading.setSpacing(8)
-    pins_heading_label=QtWidgets.QLabel('H / V Pins')
-    pins_heading_label.setStyleSheet('color:#b9b9b9;font-size:11px;')
-    pins_heading.addWidget(pins_heading_label)
-    pins_heading_line=QtWidgets.QFrame();pins_heading_line.setFrameShape(QtWidgets.QFrame.HLine)
-    pins_heading_line.setStyleSheet('color:#505050;');pins_heading.addWidget(pins_heading_line,1)
-    pins_layout.addLayout(pins_heading)
+    pins_group, pins_layout = unwrap_card('Manual Pins', 'unwrapPinsGroup')
     layout = pins_layout
     # The wheel handler and unwrap actions still share the saved angle value.
     # It has no visible control in the compact Pins section.
@@ -1482,10 +2430,9 @@ def _build_window(popup):
     for row in unwrap_rows:layout.addLayout(row)
     quads_button = button('Straighten Quads',
                           lambda: uv.quick_straighten_quads('H', angle.value()), unwrap_rows[0])
-    quads_font=quads_button.font()
-    quads_font.setPixelSize(10)
-    quads_button.setFont(quads_font)
-    quads_button.setStyleSheet(quads_button.styleSheet()+'QPushButton { padding-right: 4px; }')
+    # Short caption fits the half-width button at the shared 11 px; shortcuts keep the full name.
+    quads_button.setText('Straighten')
+    quads_button.setAccessibleName('Straighten Quads')
     quads_button.setToolTip(
         'Straighten selected quad grids and suitable strips with triangles or n-gons.\nStrips preserve UV area and receive H/V guides along their long sides.\nStrips then run constrained Unfold; quad grids do not.')
     orient_button = button('Orient Shells', uv.orient_selected_shells, unwrap_rows[1])
@@ -1497,13 +2444,18 @@ def _build_window(popup):
     unwrap_button = button('Unwrap Mesh',
                            lambda: uv.unwrap_from_edges(angle.value(), resolution=resolution, spacing_px=spacing), unwrap_rows[0])
     unwrap_rows[0].insertWidget(0,unwrap_button)
+    unwrap_button.setProperty('palettePrimary', True)
     unwrap_button.setToolTip(
         'Preserve existing UV seams, cut selected and hard edges, Unfold without pins, then Orient Shells and pack.\nH/V pins are not assigned automatically. Existing pins are removed.')
     unfold_button = button('Unfold', uv.unfold, unwrap_rows[1])
     unfold_button.setToolTip('Unfold the selection. Shift + wheel pins make Unfold affect the entire shell.')
     unwrap_rows[1].insertWidget(0,unfold_button)
+    cut_button = button('Cut', uv.cut_edges, unwrap_rows[1])
+    cut_button.setToolTip('Cut UVs along the selected edges. UVs stay in place, H/V pins are kept.')
+    sew_button = button('Sew', uv.sew_edges, unwrap_rows[1])
+    sew_button.setToolTip('Sew the selected UV seams. The smaller shell moves to the larger one, H/V pins are kept.')
     relax_group=QtWidgets.QWidget();relax_group.setObjectName('relaxAxisGroup')
-    relax_row=QtWidgets.QHBoxLayout(relax_group);relax_row.setContentsMargins(0,0,0,0);relax_row.setSpacing(2)
+    relax_row=QtWidgets.QHBoxLayout(relax_group);relax_row.setContentsMargins(0,0,0,0);relax_row.setSpacing(0)
     unwrap_rows[2].addWidget(relax_group)
     relax_button=button('Relax', uv.relax, relax_row,compact=True)
     from uv_straight_icons import icon as vector_icon
@@ -1528,7 +2480,7 @@ def _build_window(popup):
     # Refresh before Unwrap binds rotation helpers from an older Maya session.
     importlib.reload(overlaps)
     flip_group=QtWidgets.QWidget();flip_group.setObjectName('unwrapFlipGroup')
-    flip_row=QtWidgets.QHBoxLayout(flip_group);flip_row.setContentsMargins(0,0,0,0);flip_row.setSpacing(CONTROL_SPACING)
+    flip_row=QtWidgets.QHBoxLayout(flip_group);flip_row.setContentsMargins(0,0,0,0);flip_row.setSpacing(3)
     unwrap_rows[3].addWidget(flip_group);window.unwrap_flip_buttons={}
     for axis in ('U','V'):
         control=button(axis,partial(overlaps.flip,axis),flip_row,compact=True)
@@ -1538,7 +2490,7 @@ def _build_window(popup):
         control.setStyleSheet('QPushButton { padding: 0 3px; border-radius: 8px; }')
         flip_row.setStretch(flip_row.count()-1,1);window.unwrap_flip_buttons[axis]=control
     rotation_group=QtWidgets.QWidget();rotation_group.setObjectName('unwrapRotationGroup')
-    rotation_row=QtWidgets.QHBoxLayout(rotation_group);rotation_row.setContentsMargins(0,0,0,0);rotation_row.setSpacing(2)
+    rotation_row=QtWidgets.QHBoxLayout(rotation_group);rotation_row.setContentsMargins(0,0,0,0);rotation_row.setSpacing(3)
     unwrap_rows[3].addWidget(rotation_group)
     rotation_angle=CompactDensitySpinBox();rotation_angle.setObjectName('shellRotationAngle')
     rotation_angle.setRange(0.,360.);rotation_angle.setDecimals(1);rotation_angle.setSingleStep(15.)
@@ -1555,6 +2507,7 @@ def _build_window(popup):
         control.setFixedSize(26,26);control.setStyleSheet('QPushButton { padding: 0; border-radius: 8px; }')
         control.setToolTip(('Counterclockwise' if sign>0 else 'Clockwise')+' by the specified angle around the combined UV-vertex center of the selected shells.')
         window.shell_rotation_buttons[action]=control
+    rotation_row.insertWidget(0,window.shell_rotation_buttons['rotate_ccw'])
     def edit_rotation_angle():
         value,accepted=QtWidgets.QInputDialog.getDouble(window,'Rotation Angle','Angle (°)',overlaps.rotation_angle(),0.,360.,1)
         if accepted:rotation_angle.setValue(value)
@@ -1567,41 +2520,21 @@ def _build_window(popup):
     from uv_straight_match_ui import MatchController
     window.match_uvs=MatchController(window,layout)
     window.shortcut_actions['match_uvs']=window.match_uvs.start_or_cancel
-    for row in unwrap_rows:
-        row.setSpacing(CONTROL_SPACING)
-        row.setStretch(0,1);row.setStretch(1,1)
-        for index in range(row.count()):
-            item=row.itemAt(index).widget()
-            if item is not None:
-                item.setMinimumWidth(0);item.setFixedHeight(26)
-                if isinstance(item,QtWidgets.QPushButton):
-                    item.setStyleSheet(item.styleSheet()+'QPushButton { min-height: 16px; max-height: 16px; }')
-                item.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Fixed)
     # Group the existing controls without replacing their actions/controllers.
     layout = window.sections['unwrap'].content
-    def unwrap_task(title,name):
-        group=QtWidgets.QWidget(window);group.setObjectName(name)
-        group.setStyleSheet('QWidget#'+name+' {background:#3e3e3e;border-radius:10px;}')
-        content=QtWidgets.QVBoxLayout(group)
-        content.setContentsMargins(8,7,8,8);content.setSpacing(CONTROL_SPACING)
-        heading_row=QtWidgets.QHBoxLayout();heading_row.setSpacing(8)
-        heading=QtWidgets.QLabel(title);heading.setStyleSheet('color:#bbbbbb;font-size:11px;')
-        heading_row.addWidget(heading)
-        line=QtWidgets.QFrame();line.setFrameShape(QtWidgets.QFrame.HLine)
-        line.setStyleSheet('color:#505050;');heading_row.addWidget(line,1)
-        content.addLayout(heading_row)
-        return group,content
-    shape_group,shape_layout=unwrap_task('Shape','unwrapShapeGroup')
+    shape_group, shape_layout = unwrap_card('Shape', 'unwrapShapeGroup')
     shape_grid=QtWidgets.QGridLayout();shape_grid.setSpacing(CONTROL_SPACING)
     shape_grid.setColumnStretch(0,1);shape_grid.setColumnStretch(1,1)
     shape_layout.addLayout(shape_grid)
     for control,row,column in ((unfold_button,0,0),(relax_group,0,1),
-                               (quads_button,1,0),(orient_button,1,1)):
+                               (cut_button,1,0),(sew_button,1,1),
+                               (quads_button,2,0),(orient_button,2,1)):
         shape_grid.addWidget(control,row,column)
-    transform_group,transform_layout=unwrap_task('Transform','unwrapTransformGroup')
+    transform_group, transform_layout = unwrap_card('Transform', 'unwrapTransformGroup')
     transform_row=QtWidgets.QHBoxLayout();transform_row.setSpacing(CONTROL_SPACING)
     transform_layout.addLayout(transform_row)
-    transform_row.addWidget(flip_group,1);transform_row.addWidget(rotation_group,1)
+    flip_group.setFixedWidth(UNWRAP_LEFT_WIDTH)
+    transform_row.addWidget(flip_group);transform_row.addWidget(rotation_group,1)
     utilities=QtWidgets.QWidget(window);utilities.setObjectName('unwrapUtilitiesGroup')
     utilities_row=QtWidgets.QHBoxLayout(utilities)
     utilities_row.setContentsMargins(0,0,0,0);utilities_row.setSpacing(CONTROL_SPACING)
@@ -1614,143 +2547,160 @@ def _build_window(popup):
     for row in unwrap_rows:
         layout.removeItem(row)
     layout.insertWidget(0,unwrap_button)
-    unwrap_button.setFixedHeight(28)
     layout.insertWidget(1,shape_group)
     layout.insertWidget(2,transform_group)
-    layout.insertWidget(3,utilities)
+    shape_layout.addWidget(utilities)
     for row in unwrap_rows:row.deleteLater()
-    section=window.sections['unwrap']
-    section.content.setContentsMargins(12,10,12,16)
-    section.content.setSpacing(8)
-    section.pin.setIcon(vector_icon('task_pin'))
-    section.pin.toggled.connect(lambda checked=False:section.pin.setIcon(vector_icon('task_pin')))
-    def style_unwrap_button(control,action=None):
+    unwrap_section = window.sections['unwrap']
+    unwrap_section.setStyleSheet(DISPLAY_STYLE + DISPLAY_MENU_STYLE + UNWRAP_A1_STYLE)
+    unwrap_section.content.setContentsMargins(6, 6, 6, 8)
+    unwrap_section.content.setSpacing(8)
+
+    def style_unwrap_button(control, action=None, shape=False, corners=''):
+        if hasattr(control, 'icon_action') or shape:
+            action = action or control.icon_action
+            control.unwrap_paint = PaletteActionPaint(control)
+            control.installEventFilter(control.unwrap_paint)
         if action is not None:
-            if hasattr(control,'icon_action'):control.icon_action=action
-            else:control.setIcon(vector_icon(action));control.setIconSize(QtCore.QSize(16,16))
-        if hasattr(control,'centered_icon'):control.centered_icon=True
-        font=control.font();font.setPixelSize(11);control.setFont(font)
-        control.setFixedHeight(29)
-        control.setStyleSheet(control.styleSheet()+'QPushButton {background:#505050;padding:0 4px;border-radius:8px;min-height:29px;max-height:29px;} QPushButton:hover {background:#606060;}')
+            control.setIcon(vector_icon(action))
+            control.setIconSize(QtCore.QSize(20, 20) if shape else QtCore.QSize(16, 16))
+        font = control.font()
+        font.setPixelSize(12)
+        control.setFont(font)
+        height = 28 if action == 'mesh' else 32 if shape or corners else 29
+        # Shape buttons keep icons and captions in two straight columns.
+        control.setProperty('leadingPaletteIcon', shape)
+        padding = 'padding: 0 3px 0 33px; text-align: left;' if shape else 'padding: 0;' if corners else 'padding: 0 3px;'
+        control.setStyleSheet(f'QPushButton {{ {padding} min-height: {height - 2}px;'
+                              f' max-height: {height - 2}px; {corners} }}')
+        control.setFixedHeight(height)
         control.update()
     for control,action in ((unwrap_button,None),(unfold_button,'task_unfold'),
+            (cut_button,'task_cut'),(sew_button,'task_sew'),
             (quads_button,'task_quad'),(orient_button,'task_orient'),
             (relax_button,'task_relax'),(window.stack_shells.button,'task_stack'),
             (window.match_uvs.button,'task_transfer')):
-        style_unwrap_button(control,action)
-    relax_group.setFixedHeight(29);flip_group.setFixedHeight(29);rotation_group.setFixedHeight(29)
-    for control in window.relax_axis_buttons.values():
-        style_unwrap_button(control);control.setFixedWidth(27)
+        style_unwrap_button(control,action,shape=control is not unwrap_button,
+                            corners='border-top-right-radius: 0; border-bottom-right-radius: 0;' if control is relax_button else '')
+    # One-word captions keep the columns short; the full names stay in the tooltips and shortcuts.
+    orient_button.setText('Orient')
+    for control,name in ((quads_button,'Straighten Quads'),(orient_button,'Orient Shells'),
+                         (window.stack_shells.button,'Stack Shells'),(window.match_uvs.button,'Transfer UVs')):
+        control.setAccessibleName(name)
+        control.setToolTip(name+'\n'+control.toolTip())
+    relax_group.setFixedHeight(32);flip_group.setFixedHeight(29);rotation_group.setFixedHeight(29)
+    for axis, control in window.relax_axis_buttons.items():
+        # H and V continue the Relax button: square corners and a hairline between the parts.
+        style_unwrap_button(control,corners='border-left-color: #242424; border-top-left-radius: 0; border-bottom-left-radius: 0;'
+                            +(' border-top-right-radius: 0; border-bottom-right-radius: 0;' if axis=='H' else ''))
+        control.setFixedWidth(21)
+        control.setAccessibleName('Relax along ' + axis)
     # The original rows ignore minimum sizes. The Shape grid must reserve
     # room for all three Relax controls after their final styling.
     relax_button.ensurePolished()
-    relax_button.setMinimumWidth(relax_button.sizeHint().width())
+    # The hint counts the icon on top of its padding and would push the columns apart.
+    relax_button.setMinimumWidth(38 + relax_button.fontMetrics().horizontalAdvance(relax_button.text()))
     relax_row.invalidate()
     relax_group.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
     relax_group.setMinimumWidth(relax_row.minimumSize().width())
+    # The grid can allocate more room to Relax without widening the whole section.
+    for control in (unfold_button, cut_button, sew_button, quads_button, orient_button):
+        control.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
     for axis,control in window.unwrap_flip_buttons.items():style_unwrap_button(control,'task_flip_'+axis.lower())
     for action,control in window.shell_rotation_buttons.items():
-        style_unwrap_button(control,'task_'+action);control.setFixedWidth(27)
+        style_unwrap_button(control,'task_'+action);control.setFixedWidth(UNWRAP_SIDE_WIDTH)
     rotation_angle.setFixedHeight(29)
-    rotation_angle.setStyleSheet('QDoubleSpinBox {background:#494949;border:1px solid #606060;border-radius:8px;padding:0 4px;min-height:27px;max-height:27px;}')
-    layout = window.sections['packing'].content
+    rotation_angle.setMinimumWidth(rotation_angle.fontMetrics().horizontalAdvance('360.0°') + 10)
+    rotation_angle.setStyleSheet('QDoubleSpinBox { padding: 0 2px; }')
+    packing_section = window.sections['packing']
+    packing_section.setStyleSheet(DISPLAY_STYLE + DISPLAY_MENU_STYLE + PACKING_STYLE)
+    layout = packing_section.content
+    layout.setSpacing(8)
     from uv_straight_pack_ui import PowerOfTwoSpinBox, build_packing_controls
     build_packing_controls(window, layout, button)
-    layout = window.sections['display'].content
-    display_pages = {}
-    for key in ('view', 'texel', 'checker'):
-        page = QtWidgets.QWidget()
-        page.setObjectName('displayPage_'+key)
-        page_layout = QtWidgets.QVBoxLayout(page)
-        page_layout.setContentsMargins(0, 0, 0, 0)
-        page_layout.setSpacing(CONTROL_SPACING)
-        page_layout.setAlignment(QtCore.Qt.AlignTop)
-        display_pages[key] = page
-    layout.addWidget(display_pages['view'])
-    divider = QtWidgets.QFrame()
-    divider.setFixedHeight(1)
-    divider.setStyleSheet('background:#292929;')
-    layout.addWidget(divider)
-    layout.addWidget(done_group)
-    disclosure_row = QtWidgets.QHBoxLayout()
-    layout.addLayout(disclosure_row)
-    disclosures = {}
-    for key, title, action in (('texel', 'Texel', 'density_analyse'), ('checker', 'Checker', 'checker')):
-        control = DisplayDisclosureButton(title, action)
-        control.setObjectName('displayDisclosure_'+key)
-        disclosure_row.addWidget(control, 1)
-        disclosures[key] = control
-        layout.addWidget(display_pages[key])
+    display_section = window.sections['display']
+    display_section.setStyleSheet(DISPLAY_STYLE + DISPLAY_MENU_STYLE)
+    display_layout = display_section.content
+    display_layout.setSpacing(9)
+    quick_switches = QtWidgets.QHBoxLayout()
+    quick_switches.setSpacing(5)
+    display_layout.addLayout(quick_switches)
 
-    def show_display_details(active):
-        for key, control in disclosures.items():
-            control.setChecked(key == active)
-            display_pages[key].setVisible(key == active)
+    def display_card(name):
+        card = QtWidgets.QFrame()
+        card.setObjectName(name)
+        card.setProperty('displayCard', True)
+        card_layout = QtWidgets.QVBoxLayout(card)
+        card_layout.setContentsMargins(9, 8, 9, 10)
+        card_layout.setSpacing(6)
+        body = DisplayCardBody(card)
+        body_layout = QtWidgets.QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(6)
+        display_layout.addWidget(card)
+        return card_layout, body, body_layout
 
-    def toggle_display_details(checked, key):
-        active = key if checked else 'view'
-        clear_menu_messages()
-        show_display_details(active)
-        cmds.optionVar(stringValue=('ssDisplayTab', active))
-        if popup and hasattr(window, 'adjust_popup_size'):
-            QtCore.QTimer.singleShot(0, window.adjust_popup_size)
-
-    for key, control in disclosures.items():
-        control.clicked[bool].connect(partial(toggle_display_details, key=key))
-    saved_tab = cmds.optionVar(query='ssDisplayTab') if cmds.optionVar(exists='ssDisplayTab') else 'view'
-    show_display_details(saved_tab)
-    layout = display_pages['view'].layout()
-    display_grid=QtWidgets.QGridLayout();display_grid.setSpacing(CONTROL_SPACING)
-    display_grid.setColumnStretch(0,1);display_grid.setColumnStretch(1,1);layout.addLayout(display_grid)
+    distortion_layout, distortion_body, distortion_controls = display_card('displayDistortionCard')
+    texel_layout, texel_body, texel_controls = display_card('displayTexelCard')
+    checker_layout, checker_body, checker_controls = display_card('displayCheckerCard')
     import uv_straight_native as native
     if not _startup_defaults_applied:
         _startup_defaults_applied = True
-        cmds.optionVar(floatValue=('uvStraightSmallShellPixels', 1.))
-        cmds.optionVar(intValue=('uvStraightChecksResolution', 4096))
-        native.set_wireframe(True)
-        native.set_distortion(False)
+        if not cmds.optionVar(exists='uvStraightSmallShellPixels'):
+            cmds.optionVar(floatValue=('uvStraightSmallShellPixels', 1.))
+        if not cmds.optionVar(exists='uvStraightChecksResolution'):
+            cmds.optionVar(intValue=('uvStraightChecksResolution', 4096))
         if not cmds.about(batch=True):
+            pins_enabled = (bool(cmds.optionVar(query='uvStraightShowPins'))
+                            if cmds.optionVar(exists='uvStraightShowPins') else True)
             try:
-                manager = native.enable(open_uv_editor=False)
-                if not manager.pins_enabled:
-                    native.set_pins(True)
+                native.enable(open_uv_editor=False, pins_enabled=pins_enabled)
             except (RuntimeError, ValueError) as error:
                 cmds.warning('ShellShifter: could not start pin display: ' + str(error))
-    wireframe_toggle = VisibleCheckBox('Wireframe')
+    wireframe_toggle = DisplaySwitch('Wireframe', chip=True)
     wireframe_toggle.setObjectName('wireframeToggle')
     wireframe_toggle.setToolTip('Show or hide wireframe on selected shaded meshes in 3D views.\nUVs, selection and preview colors are preserved.')
     wireframe_toggle.setChecked(native.wireframe_visible())
-    display_grid.addWidget(wireframe_toggle,0,0)
-    native_toggle = VisibleCheckBox('Pins');native_toggle.setObjectName('showPinsToggle')
+    quick_switches.addWidget(wireframe_toggle, 8)
+    native_toggle = DisplaySwitch('Pins', chip=True)
+    native_toggle.setObjectName('showPinsToggle')
     native_toggle.setToolTip('Show H/V pins in the UV Editor.')
     native_toggle.setChecked(native.status().get('pins_enabled', False))
-    display_grid.addWidget(native_toggle,0,1)
-    distortion_toggle = VisibleCheckBox('Distortion');distortion_toggle.setObjectName('distortionToggle')
-    distortion_toggle.setToolTip('Show distortion on selected visible objects in real time. The UV Editor shows selected meshes or shells. Deselect to clear the display.')
+    quick_switches.addWidget(native_toggle, 5)
+    distortion_toggle = DisplaySwitch('Distortion')
+    distortion_toggle.setObjectName('distortionToggle')
+    distortion_toggle.setToolTip('Show distortion in real time on selected visible objects and on objects marked with Apply Distortion. The UV Editor shows selected meshes or shells.')
     distortion_toggle.setChecked(bool(cmds.optionVar(query='uvStraightDistortion'))
                                  if cmds.optionVar(exists='uvStraightDistortion') else False)
-    display_grid.addWidget(distortion_toggle,1,0)
-    finished_toggle = VisibleCheckBox("Done UV's")
+    distortion_layout.addWidget(distortion_toggle)
+    finished_toggle = DisplaySwitch("Done UVs", chip=True)
     finished_toggle.setObjectName('finishedUnwrapMeshesToggle')
     finished_toggle.setToolTip('Show green completion colors on marked meshes. Turning this off keeps their marks.')
-    display_grid.addWidget(finished_toggle,1,1)
-    texel_toggle = VisibleCheckBox('Texel')
+    quick_switches.addWidget(finished_toggle, 8)
+    texel_toggle = DisplaySwitch('Texel density')
     texel_toggle.setObjectName('displayTexelToggle')
     texel_toggle.setToolTip('Show texel colors previously assigned using Show Color.')
-    display_grid.addWidget(texel_toggle,2,0)
-    checker_toggle = VisibleCheckBox('Checker')
+    texel_layout.addWidget(texel_toggle)
+    checker_toggle = DisplaySwitch('Checker')
     checker_toggle.setObjectName('displayCheckerToggle')
-    checker_toggle.setToolTip('Show checker textures previously assigned using Apply Checker.')
-    display_grid.addWidget(checker_toggle,2,1)
+    checker_toggle.setToolTip('Show checker textures. Switching on also applies the checker to the selected meshes.')
+    checker_layout.addWidget(checker_toggle)
 
 
     distortion_legend = DistortionScale()
     distortion_legend.setObjectName('distortionLegend')
-    layout.addWidget(distortion_legend)
+    distortion_layout.addWidget(distortion_body)
+    distortion_controls.addWidget(distortion_legend)
     distortion_range = distortion_legend
     distortion_range.setValue(float(cmds.optionVar(query='uvStraightDistortionRange'))
                               if cmds.optionVar(exists='uvStraightDistortionRange') else 2.)
     window.distortion_scale=distortion_range
+    distortion_buttons = QtWidgets.QHBoxLayout()
+    distortion_controls.addLayout(distortion_buttons)
+    button('Apply Distortion', native.apply_distortion, distortion_buttons, compact=True).setToolTip(
+        'Keep distortion on the selected meshes after they are deselected and turn the display on.')
+    button('Remove Distortion', native.remove_distortion, distortion_buttons, compact=True).setToolTip(
+        'Stop keeping distortion on the selected meshes. Selected meshes still show it while selected.')
     native_status = QtWidgets.QLabel('Native annotations are off')
     native_status.setWordWrap(True)
     native_status.setParent(window)
@@ -1790,9 +2740,13 @@ def _build_window(popup):
                 native_status.setText('Waiting for UV Editor drawing')
         else:
             native_status.setText('Native annotations are off')
+    def set_pins_display(checked):
+        native.set_pins(checked)
+        cmds.optionVar(intValue=('uvStraightShowPins', int(checked)))
+
     def toggle_native(checked):
         try:
-            native.set_pins(checked)
+            set_pins_display(checked)
         except Exception as error:
             native_toggle.blockSignals(True)
             native_toggle.setChecked(False)
@@ -1826,7 +2780,7 @@ def _build_window(popup):
         update_distortion()
     window.display_controls = DisplayControls(window, native_toggle,
                                                distortion_toggle, distortion_range, wireframe_toggle,
-                                               finished_toggle, intensity_timer)
+                                               finished_toggle, intensity_timer, distortion_body)
 
     def toggle_finished(visible):
         uv._run(partial(uv.set_finished_unwrap_visible, visible))
@@ -1851,6 +2805,27 @@ def _build_window(popup):
     unpin_button.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Fixed)
     style_unwrap_button(unpin_button,'task_unpin')
     pin_axis_row.setStretch(0,14)
+    # Manual pins act once on the selected UVs or edges.
+    for axis, side in (('H', 'horizontally'), ('V', 'vertically')):
+        manual_button = button(axis + ' pin', partial(uv.mark, axis), pin_axis_row, compact=True)
+        manual_button.setToolTip('Pin the selected UV points or edges ' + side + '.')
+        manual_button.setIcon(pin_axis_icon(axis))
+        manual_button.setIconSize(QtCore.QSize(10, 10))
+        manual_button.setFixedHeight(29)
+        manual_button.setMinimumWidth(0)
+        manual_button.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        pin_axis_row.addWidget(manual_button, 10)
+    layout.addSpacing(4)
+    auto_heading = QtWidgets.QLabel('Auto Pins')
+    auto_heading.setObjectName('unwrapCardTitle')
+    layout.addWidget(auto_heading)
+    # Auto pins stay toggles for edge clicks; one split button H | Auto H/V | V.
+    auto_pin_row = QtWidgets.QHBoxLayout()
+    auto_pin_row.setSpacing(0)
+    layout.addLayout(auto_pin_row)
+    split_corners = {'H': 'border-top-right-radius: 0; border-bottom-right-radius: 0;',
+                     'Auto': 'border-left-color: #242424; border-radius: 0;',
+                     'V': 'border-left-color: #242424; border-top-left-radius: 0; border-bottom-left-radius: 0;'}
     window.pin_axis_buttons = {}
     for axis in ('H', 'V'):
         axis_button = QtWidgets.QPushButton(axis)
@@ -1858,13 +2833,30 @@ def _build_window(popup):
         axis_button.setCheckable(True)
         axis_button.setToolTip(
             'Click an edge to toggle pins.\nH/V: choose axis. Both: auto. Neither: off.\nShift + wheel: pin by angle.')
-        axis_button.setStyleSheet(
-            'QPushButton { background: #4b4b4b; border-radius: 9px; padding:0; min-height:29px; max-height:29px; }'
-            'QPushButton:checked { background: ' + COLORS[axis] +
-            '; color: #172027; font-weight: bold; }')
+        selected = ('background: #563a24; color: ' + COLORS['H'] + '; border-color: ' + COLORS['H']
+                    if axis == 'H' else 'background: #3b526e; color: #eeeeee; border-color: #678ab6')
+        axis_button.setStyleSheet('QPushButton { padding: 0; ' + split_corners[axis] + ' }'
+                                  ' QPushButton:checked {' + selected + ';}')
         axis_button.setFixedHeight(29)
-        pin_axis_row.addWidget(axis_button, 10)
+        axis_button.setFixedWidth(44)
+        segment_icon = pin_axis_icon(axis)
+        axis_button.setIcon(segment_icon)
+        axis_button.setIconSize(QtCore.QSize(10, 10))
+        # An active pin is already tinted in its color, so the segment steps aside.
+        axis_button.toggled.connect(lambda checked, control=axis_button, icon=segment_icon:
+                                    control.setIcon(QtGui.QIcon() if checked else icon))
         window.pin_axis_buttons[axis] = axis_button
+    window.pin_auto_axes_button = QtWidgets.QPushButton('Auto H/V')
+    window.pin_auto_axes_button.setObjectName('pinAxisAuto')
+    window.pin_auto_axes_button.setCheckable(True)
+    window.pin_auto_axes_button.setToolTip(
+        'Infer the axis for edge clicks from the selected UV points.')
+    window.pin_auto_axes_button.setFixedHeight(29)
+    window.pin_auto_axes_button.setStyleSheet('QPushButton { ' + split_corners['Auto'] + ' }'
+                                              ' QPushButton:checked { background: #354d70; border-color: #5072a1; }')
+    for control in (window.pin_axis_buttons['H'], window.pin_auto_axes_button, window.pin_axis_buttons['V']):
+        auto_pin_row.addWidget(control)
+    auto_pin_row.setStretch(1, 1)
     pick_feedback = QtWidgets.QLabel(
         'Click an edge to add/remove it and save the start. Shift + click applies through the end.')
     pick_feedback.setWordWrap(True)
@@ -1874,9 +2866,10 @@ def _build_window(popup):
     import uv_straight_pick
     importlib.reload(uv_straight_pick)
     window.pin_picker = uv_straight_pick.PinSegmentPicker(
-        window, None, pick_feedback, window.pin_axis_buttons)
-    window.sections['unwrap'].content.addWidget(pins_group)
-    layout = display_pages['texel'].layout()
+        window, None, pick_feedback, window.pin_axis_buttons, window.pin_auto_axes_button)
+    unwrap_section.content.addWidget(pins_group)
+    texel_layout.addWidget(texel_body)
+    layout = texel_controls
     import uv_straight_texel as texel
     importlib.reload(texel)
     saved_texel_resolution = (int(cmds.optionVar(query='uvStraightTexelResolution'))
@@ -1889,54 +2882,59 @@ def _build_window(popup):
         texel.set_density(density_value.value(), texel_resolution.value())
         window.texel_display.refresh()
 
-    def build_texel_row():
-        row = QtWidgets.QHBoxLayout()
-        row.setSpacing(4)
-        row.addWidget(QtWidgets.QLabel('Map Size'))
-        resolution = MapSizeSpinBox()
+    def build_texel_row(height=28, labels=True):
+        row = QtWidgets.QGridLayout()
+        row.setHorizontalSpacing(5)
+        row.setVerticalSpacing(3)
+        row.setColumnStretch(1, 1)
+        map_label = QtWidgets.QLabel('Map size')
+        map_label.setProperty('displayFieldLabel', True)
+        if labels:
+            row.addWidget(map_label, 0, 0)
+        resolution = DisplayMapSizeSpinBox()
+        map_label.setBuddy(resolution)
         resolution.setObjectName('texelMapSize')
         resolution.setFixedWidth(64)
         resolution.setValue(saved_texel_resolution)
-        row.addWidget(resolution)
+        resolution.setFixedHeight(height)
+        row.addWidget(resolution, 1, 0)
 
         segment = QtWidgets.QHBoxLayout()
         segment.setContentsMargins(0, 0, 0, 0)
-        segment.setSpacing(0)
-        row.addLayout(segment, 1)
+        segment.setSpacing(3)
+        row.addLayout(segment, 1, 1)
         get = button('Get', get_texel_density, segment)
         get.setToolTip('Get average texel density of selected shells, with equal weight per shell')
         value = CompactDensitySpinBox()
         value.setObjectName('texelDensityValue')
+        value.setAccessibleName('Texel density value')
+        value.setToolTip('Texel density in pixels per scene unit at the selected map size.')
+        density_label = QtWidgets.QLabel('Texel density')
+        density_label.setProperty('displayFieldLabel', True)
+        density_label.setBuddy(value)
+        if labels:
+            row.addWidget(density_label, 0, 1)
         value.setRange(.0001, 1000000000.)
         value.setDecimals(4)
         value.setValue(500.)
         value.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
         value.setAlignment(QtCore.Qt.AlignCenter)
-        value.setStyleSheet(
-            'QDoubleSpinBox {background:#3d3d3d;border:1px solid #555555;'
-            'border-left:0;border-right:0;border-radius:0;padding:0 4px;}'
-            'QDoubleSpinBox QLineEdit {background:transparent;border:0;padding:0;}')
         value.setMinimumWidth(0)
         value.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
-        value.setFixedHeight(28)
+        value.setFixedHeight(height)
         segment.addWidget(value, 1)
         set_button = button('Set', set_texel_density, segment)
         set_button.setToolTip('Set the texel density of selected shells at the current Map Size.')
-        for action, side in ((get, 'left'), (set_button, 'right')):
-            action.setFixedSize(34, 28)
-            action.setStyleSheet(
-                'QPushButton {background:#cfe1dc;color:#17292b;border:0;border-radius:0;padding:0;'
-                f'border-top-{side}-radius:8px;border-bottom-{side}-radius:8px;'
-                '} QPushButton:hover {background:#dfeee9;}'
-                'QPushButton:pressed {background:#aecbc2;}'
-                'QPushButton:disabled {background:#505754;color:#9baca6;}')
+        for action in (get, set_button):
+            action.setFixedSize(34, height)
         return row, resolution, value
 
-    unwrap_row, texel_resolution, density_value = build_texel_row()
+    unwrap_row, texel_resolution, density_value = build_texel_row(29, labels=False)
+    unwrap_row.setHorizontalSpacing(CONTROL_SPACING)
+    texel_resolution.setFixedWidth(UNWRAP_LEFT_WIDTH)
     display_row, display_resolution, display_value = build_texel_row()
-    unwrap_content = window.sections['unwrap'].content
-    unwrap_content.insertLayout(unwrap_content.indexOf(utilities), unwrap_row)
-    layout.addLayout(display_row)
+    transform_layout.addLayout(unwrap_row)
+    unwrap_section.content.addWidget(done_group)
     texel_resolution.valueChanged.connect(display_resolution.setValue)
     display_resolution.valueChanged.connect(texel_resolution.setValue)
     density_value.valueChanged.connect(display_value.setValue)
@@ -1950,20 +2948,31 @@ def _build_window(popup):
     texel_legend = TexelDensityScale();texel_legend.setObjectName('texelDensityContrast')
     window.texel_contrast=texel_legend
     layout.addWidget(texel_legend)
-    texel_groups_widget = QtWidgets.QWidget()
-    texel_groups_layout = QtWidgets.QVBoxLayout(texel_groups_widget)
-    texel_groups_layout.setContentsMargins(0, 0, 0, 0)
-    texel_groups_layout.setSpacing(4)
-    layout.addWidget(texel_groups_widget)
+    texel_results = TexelResultReveal(window)
     from uv_straight_texel_ui import TexelDensityController
-    window.texel_display = TexelDensityController(window,texel_resolution,texel_groups_layout,texel_legend)
+    window.texel_display = TexelDensityController(window, texel_resolution, texel_results.body, texel_legend)
+    texel_results.sync_rows()
+    window.texel_display.model.changed.connect(texel_results.sync_rows)
     texel_buttons = QtWidgets.QHBoxLayout()
     layout.addLayout(texel_buttons)
-    analyse_button = button('Show Color',window.texel_display.analyse,texel_buttons)
+    analyse_button = button('Show Color', window.texel_display.analyse, texel_buttons, compact=True)
+    analyse_button.setIcon(texel_color_icon())
+    analyse_button.setIconSize(QtCore.QSize(13, 13))
     analyse_button.setToolTip(
         'Show texel density on selected meshes. Colors and groups update after UV edits, geometry changes and Undo/Redo until Clear Color is clicked.')
-    button('Clear Color',window.texel_display.clear,texel_buttons).setToolTip(
-        'Clear texel-density colors from the viewport.')
+    clear_color = button('Clear Color', partial(texel_results.clear, window.texel_display.clear),
+                         texel_buttons, compact=True)
+    clear_color.setToolTip('Clear texel-density colors from the viewport.')
+    clear_color.setIcon(action_icon('clear'))
+    clear_color.setIconSize(QtCore.QSize(15, 15))
+    texel_buttons.setStretch(0, 1)
+    texel_buttons.setStretch(1, 1)
+    layout.addWidget(texel_results)
+    divider = QtWidgets.QFrame()
+    divider.setFixedHeight(1)
+    divider.setProperty('displayDivider', True)
+    layout.addWidget(divider)
+    layout.addLayout(display_row)
     import uv_straight_texel as texel_preview
     texel_toggle.setChecked(texel_preview.visible())
     checker_toggle.setChecked(checker.visible())
@@ -1975,9 +2984,34 @@ def _build_window(popup):
             texel_preview.show(model.groups, model.contrast)
 
     texel_toggle.clicked[bool].connect(show_texel)
-    checker_toggle.clicked[bool].connect(lambda checked: uv._run(partial(checker.set_visible, checked)))
-    display_pages['checker'].layout().addWidget(checker_group)
-    layout = window.sections['checks'].content
+    def show_checker(checked):
+        checker.set_visible(checked)
+        # Switching on checkers the selected meshes right away, like Apply Checker.
+        if checked and cmds.ls(selection=True, objectsOnly=True, dag=True, type='mesh', noIntermediate=True):
+            checker.apply(tiles.value(), checker_style.currentData())
+
+    checker_toggle.clicked[bool].connect(lambda checked: uv._run(partial(show_checker, checked)))
+    checker_layout.addWidget(checker_body)
+    checker_controls.addWidget(checker_group)
+    for toggle, body in ((distortion_toggle, distortion_body), (texel_toggle, texel_body),
+                         (checker_toggle, checker_body)):
+        toggle.toggled.connect(body.set_active)
+        body.set_active(toggle.isChecked())
+    for styled_section in (display_section, unwrap_section):
+        for control in styled_section.findChildren(QtWidgets.QPushButton):
+            DisplayButtonFeedback(control)
+    for resolution_control in (display_resolution, texel_resolution):
+        DisplayButtonFeedback(resolution_control.size_menu)
+    DisplayButtonFeedback(window.category_buttons['display'])
+    DisplayButtonFeedback(window.category_buttons['unwrap'])
+    checks_section = window.sections['checks']
+    checks_section.setStyleSheet(DISPLAY_STYLE + DISPLAY_MENU_STYLE)
+    checks_section.content.setContentsMargins(6, 6, 6, 8)
+    checks_section.content.setSpacing(5)
+    geometry_card, layout = palette_card(checks_section, 'checksGeometry')
+    layout.setContentsMargins(8, 6, 8, 7)
+    layout.setSpacing(5)
+    checks_section.content.addWidget(geometry_card)
     import uv_straight_check_ui
     importlib.reload(uv_straight_check_ui)
     from uv_straight_check_ui import ErrorCheckController, HardEdgeNavigator, ResultLabel
@@ -1993,13 +3027,6 @@ def _build_window(popup):
     parameters_grid.setColumnStretch(1, 1)
     parameters_grid.addWidget(QtWidgets.QLabel('Min feature size'), 0, 0)
     parameters_grid.addWidget(QtWidgets.QLabel('Map Size'), 0, 1)
-    def checks_group(title):
-        heading = QtWidgets.QLabel(title)
-        heading.setObjectName('uvCheckGroup')
-        heading.setContentsMargins(0, 6, 0, 0)
-        heading.setStyleSheet('QLabel { color: #aaaaaa; }')
-        layout.addWidget(heading)
-        return heading
     layout.addWidget(checks_parameters)
     minimum_pixels = QtWidgets.QDoubleSpinBox()
     minimum_pixels.setObjectName('uvCheckMinimumPixels')
@@ -2029,7 +3056,34 @@ def _build_window(popup):
     window.checks_minimum_pixels = minimum_pixels
     window.checks_resolution = checks_resolution
     checks_status = ResultLabel()
+    # Maya selection right after a find with results; the button fixes while it stays the same.
+    small_fix = {'selection': None}
+    def selected_items():
+        return frozenset(cmds.ls(selection=True, long=True, flatten=True) or ())
+    def arm_small_fix(selection=None):
+        small_fix['selection'] = selection
+        small_shell_button.setText('Fix Small / Thin Shells' if selection else 'Find Small / Thin Shells')
+        small_shell_button.setProperty('palettePrimary', bool(selection))
+        small_shell_button.style().unpolish(small_shell_button)
+        small_shell_button.style().polish(small_shell_button)
+        small_shell_button.setToolTip(
+            'Scale each selected small/thin shell up by the smallest factor that brings it to the threshold. '
+            'Changing the selection, Min feature size or Map Size returns Find.' if selection else
+            'Select whole shells whose overall dimension or local polygon-strip width is below the threshold.')
+        ui_language.refresh_hover(small_shell_button)
     def find_small_shells():
+        if small_fix['selection'] is not None and small_fix['selection'] == selected_items():
+            arm_small_fix()
+            fixed, skipped = checks.fix_small_shells(minimum_pixels.value(), checks_resolution.value())
+            text = ('Scaled {} shell{} up to {:.2f} px at {} px.'.format(
+                        fixed, '' if fixed == 1 else 's', minimum_pixels.value(), checks_resolution.value())
+                    if fixed else 'No small or thin shells below {:.2f} px at {} px.'.format(
+                        minimum_pixels.value(), checks_resolution.value()))
+            if skipped:
+                text += ' · {} zero-area shell{} skipped.'.format(skipped, '' if skipped == 1 else 's')
+            checks_status.setText(text)
+            return
+        arm_small_fix()
         found = checks.select_small_shells(minimum_pixels.value(),
                                            checks_resolution.value())
         if found:
@@ -2037,13 +3091,21 @@ def _build_window(popup):
                 'Selected {} small/thin shell{} · limit {:.2f} px at {} px.'.format(
                     len(found), '' if len(found) == 1 else 's',
                     minimum_pixels.value(), checks_resolution.value()))
+            arm_small_fix(selected_items())
         else:
             checks_status.setText(
                 'No small or thin shells below {:.2f} px at {} px.'.format(
                     minimum_pixels.value(), checks_resolution.value()))
     small_shell_button = button('Find Small / Thin Shells', find_small_shells)
-    small_shell_button.setToolTip(
-        'Select whole shells whose overall dimension or local polygon-strip width is below the threshold.')
+    arm_small_fix()
+    def small_selection_changed(*unused):
+        if small_fix['selection'] is not None and small_fix['selection'] != selected_items():
+            arm_small_fix()
+    import maya.api.OpenMaya as om
+    small_selection_callback = om.MEventMessage.addEventCallback('SelectionChanged', small_selection_changed)
+    window.destroyed.connect(lambda *unused: om.MMessage.removeCallback(small_selection_callback))
+    for check_input in (minimum_pixels, checks_resolution):
+        check_input.valueChanged.connect(lambda *unused: arm_small_fix())
     layout.addWidget(checks_status)
     zero_area_status = ResultLabel()
     def select_zero_area_shells():
@@ -2062,10 +3124,10 @@ def _build_window(popup):
     def check_hard_edges():
         window.hard_edge_navigation.clear()
         hard_edge_status.setText('')
-        found = checks.show_hard_edges_without_seams(select_edges=False)
+        found = checks.show_hard_edges_without_seams(select_edges=True)
         if not found:
             hard_edge_status.setText('No hard edges without UV cuts.')
-        window.hard_edge_navigation.load(found)
+        window.hard_edge_navigation.load(checks.hard_edge_loops(found))
         if hasattr(window, 'adjust_popup_size'):
             QtCore.QTimer.singleShot(0, window.adjust_popup_size)
     overlap_status = ResultLabel()
@@ -2079,14 +3141,18 @@ def _build_window(popup):
             raise
     hard_edge_button = button('Check Hard Edges', check_hard_edges)
     hard_edge_button.setToolTip(
-        'Find hard edges without UV cuts. Use the arrows to frame one edge at a time in the viewport.')
+        'Find and select all hard edges without UV cuts. Use the arrows to select and frame one edge loop at a time in the viewport.')
     layout.addWidget(hard_edge_status)
     layout.addWidget(window.hard_edge_navigation)
-    checks_group('Overlaps')
+    overlap_card, layout = palette_card(checks_section, 'checksOverlaps', 'Overlaps')
+    layout.itemAt(0).widget().setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+    layout.setContentsMargins(8, 6, 8, 7)
+    layout.setSpacing(5)
+    checks_section.content.addWidget(overlap_card)
     register_button(window,'Select Overlaps',check_uv_overlaps)
     layout.addWidget(overlap_status)
     window.error_checks = ErrorCheckController(window, layout)
-    window.error_checks.button.setAccessibleName('Bad Overlaps')
+    window.error_checks.button.setAccessibleName('Find Bad Overlaps')
     seam_status = ResultLabel()
     seam_status.setObjectName('butterflySeamResult')
     def fix_butterfly_overlaps():
@@ -2111,34 +3177,59 @@ def _build_window(popup):
     seam_button.setToolTip(
         'Restore sewn seams where neighboring UV faces fold onto the same side. Cut and select shell boundaries on selected meshes or fully selected shells. UVs stay in place; current UV sets are used. Supports Undo.')
     layout.addWidget(seam_status)
-    checks_group('UV Sets')
-    layout = window.sections['overlaps'].content
+    sets_card, check_sets_layout = palette_card(checks_section, 'checksUVSets', 'UV Sets')
+    check_sets_layout.itemAt(0).widget().setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+    check_sets_layout.setContentsMargins(8, 6, 8, 7)
+    check_sets_layout.setSpacing(5)
+    checks_section.content.addWidget(sets_card)
+    move_section = window.sections['overlaps']
+    # Move Overlaps "After" (approved 2026-12-11): Packing's flat language, cards split at 50%.
+    move_section.setStyleSheet(DISPLAY_STYLE + PACKING_STYLE + """
+        QToolButton#overlapMoveArrow, QToolButton#overlapShowOriginals {
+            background: #4a4a4a; border: 1px solid #4a4a4a; border-top-color: #5c5c5c; border-bottom-color: #1a1a1a;
+            border-radius: 8px; padding: 0;
+        }
+        QToolButton#overlapMoveArrow:hover, QToolButton#overlapShowOriginals:hover {
+            background: #555555; border-color: #555555; border-top-color: #676767; border-bottom-color: #1a1a1a;
+        }
+        QToolButton#overlapMoveArrow:pressed, QToolButton#overlapShowOriginals:pressed { background: #3c3c3c; border-color: #3c3c3c; }
+        QToolButton#overlapMoveArrow:focus, QToolButton#overlapShowOriginals:focus { border-color: #73a6eb; }
+        QToolButton#overlapShowOriginals:checked { background: #574326; border-color: #9a7842; }
+        QPushButton#overlapSelectTile:checked { background: #2c3645; color: #cfe2ff; border-color: #678ab6; }
+        QLabel#overlapResult { background: #1d1d1d; border-radius: 5px; padding: 3px 5px; }
+        QLabel#overlapOriginalValue {
+            background: #242424; border: 1px solid #383838; border-radius: 9px; padding: 0 6px; color: #a4a4a4;
+        }
+        QLabel#overlapOriginalValue[hasOriginals="true"] { color: #e8ba78; border-color: #6b5433; }
+    """)
+    move_section.content.setContentsMargins(6, 6, 6, 9)
+    move_section.content.setSpacing(6)
+    selection_card, selection_layout = palette_card(move_section, 'overlapSelection', 'Selection')
+    originals_card, originals_layout = palette_card(move_section, 'overlapOriginals')
+    move_card, move_layout = palette_card(move_section, 'overlapTransform', 'Move & Flip')
+    for card in (selection_card, originals_card, move_card):
+        card.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+        move_section.content.addWidget(card)
+    for card_layout in (move_layout, selection_layout):
+        card_layout.itemAt(0).widget().setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
     move_pad = QtWidgets.QWidget()
     move_pad.setObjectName('overlapMovePad')
-    move_pad.setStyleSheet(
-        'QWidget#overlapMovePad { background: transparent; border: 0; }'
-        'QToolButton#overlapMoveArrow { background: #525252; border: 0; '
-        'border-radius: 10px; padding: 0; }'
-        'QToolButton#overlapMoveArrow:hover { background: #626262; }'
-        'QToolButton#overlapMoveArrow:pressed { background: #424242; }'
-        'QPushButton#overlapFlipButton { background: #525252; '
-        'border-radius: 10px; padding: 0 5px; }'
-        'QPushButton#overlapFlipButton:hover { background: #626262; }'
-        'QPushButton#overlapFlipButton:pressed { background: #424242; }')
     move_row = QtWidgets.QHBoxLayout(move_pad)
     move_row.setContentsMargins(0, 0, 0, 0)
-    move_row.setSpacing(10)
-    left_controls = QtWidgets.QGridLayout()
+    move_row.setSpacing(CONTROL_SPACING)
+    left_half = QtWidgets.QWidget()
+    left_half.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+    left_controls = QtWidgets.QGridLayout(left_half)
     left_controls.setContentsMargins(0, 0, 0, 0)
-    left_controls.setHorizontalSpacing(6)
+    left_controls.setHorizontalSpacing(CONTROL_SPACING)
     left_controls.setVerticalSpacing(6)
     left_controls.setColumnStretch(1, 1)
     left_controls.setColumnStretch(2, 1)
     for row_index, title in enumerate(('Step', 'Flip')):
         control_label = QtWidgets.QLabel(title)
-        control_label.setFixedWidth(28)
+        control_label.setProperty('displayFieldLabel', True)
         left_controls.addWidget(control_label, row_index, 0)
-    move_row.addLayout(left_controls, 1)
+    move_row.addWidget(left_half, 1)
     move_step = QtWidgets.QDoubleSpinBox()
     move_step.setObjectName('overlapMoveStep')
     move_step.setRange(.001, 10000.)
@@ -2148,6 +3239,7 @@ def _build_window(popup):
     move_step.setAlignment(QtCore.Qt.AlignCenter)
     move_step.setFixedHeight(28)
     move_step.setMinimumWidth(60)
+    move_step.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
     move_step.setStyleSheet('QDoubleSpinBox#overlapMoveStep { padding: 0 5px; min-height: 0; }')
     saved_move_step = (float(cmds.optionVar(query='uvStraightOverlapMoveStep'))
                        if cmds.optionVar(exists='uvStraightOverlapMoveStep') else 1.)
@@ -2159,41 +3251,59 @@ def _build_window(popup):
     left_controls.addWidget(move_step, 0, 1, 1, 2)
     window.overlap_move_step = move_step
     window.overlap_flip_buttons = {}
+    def flip_selected(axis):
+        count = overlaps.flip(axis)
+        show_overlap_result('Flipped {:,} selected shell{} along {}.'.format(
+            count, '' if count == 1 else 's', axis))
+
     for column, (axis, hint) in enumerate((('U', 'horizontally'), ('V', 'vertically')), 1):
-        flip_button = button(axis, partial(overlaps.flip, axis), left_controls)
+        flip_button = button(axis, partial(flip_selected, axis), left_controls, compact=True)
         left_controls.removeWidget(flip_button)
         left_controls.addWidget(flip_button, 1, column)
         flip_button.setObjectName('overlapFlipButton')
         flip_button.setIcon(vector_icon('flip_'+axis.lower()))
-        flip_button.setIconSize(QtCore.QSize(18, 18))
+        flip_button.setIconSize(QtCore.QSize(14, 14))
         flip_button.setFixedHeight(28)
-        flip_button.setMinimumWidth(40)
+        flip_button.setMinimumWidth(34)
         flip_button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         flip_button.setAccessibleName('Flip UV shells along ' + axis)
         flip_button.setToolTip('Flip selected UV shells {} along {}.'.format(hint, axis))
         window.overlap_flip_buttons[axis] = flip_button
-    move_grid = QtWidgets.QGridLayout()
+    right_half = QtWidgets.QWidget()
+    right_half.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+    move_grid = QtWidgets.QGridLayout(right_half)
     move_grid.setContentsMargins(0, 0, 0, 0)
-    move_grid.setHorizontalSpacing(4)
+    move_grid.setHorizontalSpacing(CONTROL_SPACING)
     move_grid.setVerticalSpacing(6)
-    move_row.addLayout(move_grid)
-    layout.addWidget(move_pad)
-    separator = QtWidgets.QFrame()
-    separator.setObjectName('overlapSeparator')
-    separator.setFixedHeight(1)
-    separator.setStyleSheet('QFrame#overlapSeparator { background: #515151; border: 0; }')
-    original_status = QtWidgets.QLabel()
-    original_status.setObjectName('overlapOriginalCount')
-    original_status.setMinimumWidth(0)
-    original_status.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+    for column in range(3):
+        move_grid.setColumnStretch(column, 1)
+    move_row.addWidget(right_half, 1)
+    right_half.backdrop = BackdropPlate(right_half, move_card, 4, 12)
+    move_layout.addWidget(move_pad)
+    original_header = QtWidgets.QHBoxLayout()
+    original_header.setContentsMargins(0, 0, 0, 0)
+    original_header.setSpacing(6)
+    original_status = QtWidgets.QLabel('Originals')
+    original_status.setObjectName('paletteCardTitle')
+    original_header.addWidget(original_status)
+    original_value = QtWidgets.QLabel(alignment=QtCore.Qt.AlignCenter)
+    original_value.setObjectName('overlapOriginalValue')
+    original_value.setFixedHeight(18)
+    original_value.setMinimumWidth(20)
+    original_value.setAccessibleName('Original shell count')
+    original_header.addWidget(original_value)
+    original_header.addStretch(1)
+    originals_layout.addLayout(original_header)
     original_buttons = QtWidgets.QHBoxLayout()
     original_buttons.setContentsMargins(0, 0, 0, 0)
-    original_buttons.setSpacing(6)
-    original_buttons.addWidget(original_status, 1)
+    original_buttons.setSpacing(CONTROL_SPACING)
     def update_original_status():
         count = overlaps.original_count()
-        original_status.setText('Originals {}'.format(count))
-        original_status.setToolTip('Assigned originals: {} UV shells'.format(count))
+        original_value.setText('{:,}'.format(count))
+        original_value.setToolTip('Assigned originals: {} UV shells'.format(count))
+        original_value.setProperty('hasOriginals', count > 0)
+        original_value.style().unpolish(original_value)
+        original_value.style().polish(original_value)
         with signals_blocked(show_original_color):
             show_original_color.setChecked(overlaps.original_color_visible())
     def set_overlap_originals():
@@ -2202,17 +3312,19 @@ def _build_window(popup):
     def clear_overlap_originals():
         overlaps.clear_originals_from_selection()
         update_original_status()
-    set_original_button = button('Set Selection as Original', set_overlap_originals, original_buttons)
-    set_original_button.setText('Set Selected')
+    set_original_button = button('Set Selection as Original', set_overlap_originals, original_buttons, compact=True)
+    set_original_button.setText('Set')
+    set_original_button.setAccessibleName('Set as Originals')
     set_original_button.setObjectName('overlapSetOriginals')
     set_original_button.setToolTip('Add selected meshes or UV shells to the originals.')
-    clear_original_button = button('Clear Originals', clear_overlap_originals, original_buttons)
+    clear_original_button = button('Clear Originals', clear_overlap_originals, original_buttons, compact=True)
     clear_original_button.setText('Clear')
     clear_original_button.setObjectName('overlapClearOriginals')
+    clear_original_button.setAccessibleName('Clear selected Originals')
     clear_original_button.setToolTip('Remove only selected meshes or UV shells from the originals.')
     for control in (set_original_button, clear_original_button):
         control.setFixedHeight(28)
-        control.setStyleSheet('QPushButton { padding: 0 6px; min-height: 0; border-radius: 10px; }')
+        control.setStyleSheet('QPushButton { padding: 0 6px; min-height: 0; }')
     show_original_color = QtWidgets.QToolButton()
     show_original_color.setObjectName('overlapShowOriginals')
     show_original_color.setCheckable(True)
@@ -2221,11 +3333,17 @@ def _build_window(popup):
     show_original_color.setFixedSize(28, 28)
     show_original_color.setAccessibleName('Show Originals Color')
     show_original_color.setToolTip('Show assigned originals in yellow in the model viewport.')
-    show_original_color.setStyleSheet(
-        'QToolButton#overlapShowOriginals { background: #525252; border-radius: 10px; padding: 0; }'
-        'QToolButton#overlapShowOriginals:hover { background: #626262; }'
-        'QToolButton#overlapShowOriginals:checked { background: #707070; }')
-    original_buttons.addWidget(show_original_color)
+    original_buttons.removeWidget(clear_original_button)
+    clear_half = QtWidgets.QWidget()
+    clear_row = QtWidgets.QHBoxLayout(clear_half)
+    clear_row.setContentsMargins(0, 0, 0, 0)
+    clear_row.setSpacing(CONTROL_SPACING)
+    clear_row.addWidget(clear_original_button, 1)
+    clear_row.addWidget(show_original_color)
+    original_buttons.addWidget(clear_half, 1)
+    original_buttons.setStretchFactor(set_original_button, 1)
+    for half in (set_original_button, clear_half):
+        half.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
     def set_overlap_original_color(enabled):
         try:
             overlaps.set_original_color_visible(enabled)
@@ -2238,16 +3356,13 @@ def _build_window(popup):
     # Constructing another palette must not replace a running display layer.
     if not native.status().get('enabled'):
         overlaps.refresh_original_colors()
-    output = QtWidgets.QLabel()
+    output = ResultLabel()
     output.setObjectName('overlapResult')
     output.setWordWrap(True)
     output.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-    output.hide()
     def show_overlap_result(text):
+        tile_button.setChecked(False)
         output.setText(text)
-        output.setVisible(bool(text))
-        if hasattr(window, 'adjust_popup_size'):
-            QtCore.QTimer.singleShot(0, window.adjust_popup_size)
     def analyse_overlaps():
         try:
             plan = overlaps.analyse()
@@ -2258,7 +3373,7 @@ def _build_window(popup):
     def move_selected(unit):
         offset = (unit[0]*move_step.value(), unit[1]*move_step.value())
         count = overlaps.move_selected_shells(offset)
-        show_overlap_result('Moved {} selected shell{} by U {:.4f}, V {:.4f}.'.format(
+        show_overlap_result('Moved {:,} selected shell{} by U\u00a0{:,.4f}, V\u00a0{:,.4f}.'.format(
             count, '' if count == 1 else 's', offset[0], offset[1]))
     arrow_specs = {
         'up': ((0., 1.), 0, 1), 'left': ((-1., 0.), 1, 0),
@@ -2269,35 +3384,107 @@ def _build_window(popup):
         arrow.setObjectName('overlapMoveArrow')
         arrow.setIcon(move_arrow_icon(direction))
         arrow.setIconSize(QtCore.QSize(18, 18))
-        arrow.setFixedSize(28, 28)
+        arrow.setFixedHeight(28)
+        arrow.setMinimumWidth(28)
+        arrow.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         arrow.setAccessibleName('Move selected shells ' + direction)
         arrow.setToolTip('Move all selected UV shells {} by Step.'.format(
             {'up': 'up', 'down': 'down', 'left': 'left', 'right': 'right'}[direction]))
         arrow.setProperty('moveDirection', direction)
-        arrow.clicked.connect(lambda checked=False, unit=unit: uv._run(lambda: move_selected(unit)))
+        def invoke_move(checked=False, unit=unit, arrow=arrow):
+            from uv_straight_menu import after_menu_interaction
+            feedback = arrow.display_feedback
+            delay = 44 if feedback.tapping() else 0
+            after_menu_interaction(partial(uv._run, partial(move_selected, unit)),
+                                   palette=window if popup else None, delay=delay)
+        arrow.clicked.connect(invoke_move)
         window.shortcut_actions['move_' + direction] = partial(move_selected, unit)
-        move_grid.addWidget(arrow, row_index, column_index, QtCore.Qt.AlignCenter)
+        move_grid.addWidget(arrow, row_index, column_index)
         window.overlap_move_arrows[direction] = arrow
-    analyse_button = button('Analyse Select', analyse_overlaps)
+    selection_actions = QtWidgets.QHBoxLayout()
+    selection_actions.setSpacing(CONTROL_SPACING)
+    selection_layout.addLayout(selection_actions)
+    analyse_button = button('Analyse Select', analyse_overlaps, selection_actions, compact=True)
+    analyse_button.setText('Find Overlaps')
     analyse_button.setObjectName('overlapAnalyse')
+    analyse_button.setProperty('palettePrimary', True)
     analyse_button.setIcon(overlap_action_icon('analyse'))
     analyse_button.setIconSize(QtCore.QSize(16, 16))
     analyse_button.setFixedHeight(28)
     analyse_button.setToolTip('Find overlapping copies only among selected UV shells, in any tiles.\nOne source remains in each stack; flipped copies are selected first.\nSelecting a mesh or group checks all its shells. UVs are not moved.')
+    def select_overlap_tile(u, v, shapes):
+        tile_button.setChecked(False)
+        count = overlaps.select_tile((u, v), shapes)
+        show_overlap_result('Selected {:,} shell{} in tile ({}, {}).'.format(
+            count, '' if count == 1 else 's', u, v))
     def pick_selection_tile():
         import uv_straight_pack_target as target
         shapes = overlaps._selected_mesh_shapes()
-        def select_tile(u,v):
-            count = overlaps.select_tile((u,v),shapes)
-            show_overlap_result('Selected {} shell{} in tile ({}, {}).'.format(
-                count,'' if count==1 else 's',u,v))
-        target.choose_tile(lambda u,v:uv._run(lambda:select_tile(u,v)))
-    tile_button = button('Select in Tile',pick_selection_tile,compact=True)
+        tile_button.setChecked(False)
+        target.choose_tile(lambda u, v: uv._run(lambda: select_overlap_tile(u, v, shapes)))
+    tile_button = QtWidgets.QPushButton('Select in Tile')
     tile_button.setObjectName('overlapSelectTile')
-    tile_button.setToolTip('Select whole visible shells inside a tile on selected meshes or in a group.\nPoint at a tile in the UV Editor and left-click. Esc or right-click cancels.\nShells crossing tile boundaries are not selected.')
-    layout.addWidget(output)
-    layout.addWidget(separator)
-    layout.addLayout(original_buttons)
+    tile_button.setCheckable(True)
+    tile_button.setToolTip('Select whole visible shells inside a UV tile on the selected meshes or group.')
+    selection_actions.addWidget(tile_button, 1)
+    selection_actions.setStretch(0, 1)
+    analyse_button.setStyleSheet('QPushButton { padding: 0 3px; min-height: 26px; max-height: 26px; }')
+    tile_button.setStyleSheet('QPushButton { padding: 0 3px; min-height: 26px; max-height: 26px; }')
+    for control in (analyse_button, tile_button):
+        control.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+    register_button(window, 'Select in Tile', pick_selection_tile)
+
+    tile_choices = QtWidgets.QWidget()
+    tile_choices.setObjectName('overlapTileChoices')
+    tiles_layout = QtWidgets.QVBoxLayout(tile_choices)
+    tiles_layout.setContentsMargins(0, 0, 0, 0)
+    tiles_layout.setSpacing(5)
+    tile_label = QtWidgets.QLabel('Choose a UV tile')
+    tile_label.setProperty('displayFieldLabel', True)
+    tile_label.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+    tiles_layout.addWidget(tile_label)
+    presets = QtWidgets.QHBoxLayout()
+    presets.setSpacing(5)
+    tiles_layout.addLayout(presets)
+    for number, u, v in ((1001, 0, 0), (1002, 1, 0), (1011, 0, 1)):
+        def select_preset(u=u, v=v):
+            select_overlap_tile(u, v, overlaps._selected_mesh_shapes())
+        tile_preset = button(str(number), select_preset, presets, compact=True)
+        tile_preset.setObjectName('overlapTile' + str(number))
+        tile_preset.setFixedHeight(23)
+    pick_tile = button('Pick in UV Editor', pick_selection_tile, tiles_layout, compact=True)
+    pick_tile.setObjectName('overlapPickTile')
+    pick_tile.setFixedHeight(23)
+    pick_tile.setToolTip('Point at any tile in the UV Editor and left-click. Esc or right-click cancels.')
+    tile_choices.hide()
+    selection_layout.addWidget(tile_choices)
+    tile_reveal = PaletteDisclosure(tile_choices, window)
+    selection_layout.addWidget(output)
+    output.palette_reveal = PaletteDisclosure(output, window)
+
+    shortcut_type = getattr(QtGui, 'QShortcut', None) or QtWidgets.QShortcut
+    cancel_choices = shortcut_type(QtGui.QKeySequence(QtCore.Qt.Key_Escape), selection_card)
+    cancel_choices.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+    cancel_choices.setEnabled(False)
+
+    def close_tile_choices():
+        tile_button.setChecked(False)
+        tile_button.setFocus(QtCore.Qt.ShortcutFocusReason)
+
+    def show_tile_choices(opened):
+        if opened:
+            output.setText('')
+        tile_reveal.set_open(opened)
+        cancel_choices.setEnabled(opened)
+
+    cancel_choices.activated.connect(close_tile_choices)
+    tile_button.toggled.connect(show_tile_choices)
+    originals_layout.addLayout(original_buttons)
+    for control in (analyse_button, tile_button, set_original_button, clear_original_button):
+        control.setFixedHeight(28)
+    for control in move_section.findChildren(QtWidgets.QAbstractButton):
+        if not hasattr(control, 'display_feedback'):
+            DisplayButtonFeedback(control)
     import uv_straight_uv_merge as uv_sets
     import uv_straight_uv_merge_command as uv_merge_command
     import uv_straight_uv_set_ui as uv_set_ui
@@ -2305,7 +3492,20 @@ def _build_window(popup):
     importlib.reload(uv_merge_command)
     importlib.reload(uv_set_ui)
     window.uv_sets = uv_set_ui.UVSetController(
-        window, window.sections['checks'].content, button_text='Cleanup')
+        window, check_sets_layout, button_text='Clean Up Extra UV Sets')
+    for check_action in (small_shell_button, zero_area_button, hard_edge_button,
+                         window.error_checks.button, seam_button, window.uv_sets.button):
+        check_action.setProperty('leadingPaletteIcon', True)
+        style_palette_action(check_action)
+    for result in (checks_status, zero_area_status, hard_edge_status, overlap_status, seam_status, window.uv_sets.status):
+        result.palette_reveal = PaletteDisclosure(result, window)
+    for check_control in (minimum_pixels, checks_resolution):
+        check_control.setFixedHeight(27)
+    for check_option in checks_section.findChildren(QtWidgets.QAbstractButton):
+        if not hasattr(check_option, 'display_feedback'):
+            DisplayButtonFeedback(check_option)
+    for key in ('packing', 'materials', 'checks', 'overlaps'):
+        DisplayButtonFeedback(window.category_buttons[key])
     import uv_straight_menu as plugin_menu
     window.shortcut_actions.update({
         # Keep saved command IDs callable after removing their palette buttons.
@@ -2319,7 +3519,7 @@ def _build_window(popup):
         'checker_gray': lambda: checker.apply(tiles.value(), 'gray'),
         'checker_color': lambda: checker.apply(tiles.value(), 'color'),
         'wireframe': lambda: native.set_wireframe(not native.wireframe_visible()),
-        'show_pins': lambda: native.set_pins(not native.display_state()['pins_enabled']),
+        'show_pins': lambda: set_pins_display(not native.display_state()['pins_enabled']),
         'distortion': lambda: native.set_distortion(not native.display_state()['distortion_enabled'],
                                                    native.display_state()['distortion_range']),
         'original_color': lambda: set_overlap_original_color(not overlaps.original_color_visible()),
@@ -2329,7 +3529,9 @@ def _build_window(popup):
     from uv_straight_material_ui import MaterialController
     window.materials = MaterialController(window, window.sections['materials'].content)
     from uv_straight_updates import UpdateController
-    window.updates = UpdateController(window, window.sections['updates'].content)
+    updates_section = window.sections['updates']
+    updates_section.setStyleSheet(DISPLAY_STYLE + DISPLAY_MENU_STYLE)
+    window.updates = UpdateController(window, updates_section.content)
     def section_action(section, callback):
         if not window.isVisible():
             if not popup and cmds.workspaceControl(DOCK_CONTROL, query=True, exists=True):
@@ -2338,6 +3540,10 @@ def _build_window(popup):
                 QtWidgets.QWidget.setVisible(window, True)
         select_category(section)
         callback()
+
+    def focus_display_card(toggle):
+        toggle.setFocus(QtCore.Qt.ShortcutFocusReason)
+        scroll.ensureWidgetVisible(toggle.parentWidget(), 0, CONTROL_SPACING)
 
     transfer_checkbox = window.packing_controls['transfer']
     textures = window.materials.textures
@@ -2348,8 +3554,8 @@ def _build_window(popup):
         'shell_groups': partial(section_action, 'packing', window.uv_group_buttons['pack'].click),
         'texture_transfer': partial(section_action, 'packing', transfer_checkbox.click),
         'transfer_connect': partial(section_action, 'packing', window.texture_transfer.button.click),
-        'display_texel': partial(section_action, 'display', disclosures['texel'].click),
-        'display_checker': partial(section_action, 'display', disclosures['checker'].click),
+        'display_texel': partial(section_action, 'display', partial(focus_display_card, texel_toggle)),
+        'display_checker': partial(section_action, 'display', partial(focus_display_card, checker_toggle)),
         'material_assign': partial(section_action, 'materials', textures.import_button.click),
         'material_clear': partial(section_action, 'materials', textures.clear_button.click),
         'material_convert': partial(section_action, 'materials', textures.convert_button.click),
@@ -2357,56 +3563,34 @@ def _build_window(popup):
         'material_refresh': partial(section_action, 'materials', window.materials.refresh_button.click),
         'check_updates': window.updates.button.click,
     })
-    keymaps.build_ui(window.sections['settings'].content, window)
+    keymaps_section = window.sections['settings']
+    keymaps_section.setStyleSheet(DISPLAY_STYLE + DISPLAY_MENU_STYLE)
+    keymaps.build_ui(keymaps_section.content, window)
     ui_language.apply(window)
+    window.palette_height = PaletteHeight(window, scroll, viewport, contents, category_row, rail)
+    window.adjust_popup_size = window.palette_height.request
     if popup:
-        window.setWindowFlags(window.transient_popup_type | QtCore.Qt.FramelessWindowHint |
+        window.setWindowFlags(QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint |
                               QtCore.Qt.NoDropShadowWindowHint)
         window.setAttribute(QtCore.Qt.WA_DeleteOnClose)
         cursor = QtGui.QCursor.pos()
         screen = QtGui.QGuiApplication.screenAt(cursor)
         if screen is None:
             screen = QtGui.QGuiApplication.primaryScreen()
-        width = 340
-        anchor = cursor + QtCore.QPoint(10, 10)
-        window.popup_positioned = False
-        def adjust_popup_size():
-            from shiboken2 import isValid
-            if not isValid(window):
-                return
-            visible = [section for section in window.sections.values()
-                       if not section.isHidden()]
-            for section in visible:
-                section.ensurePolished()
-                section.layout().activate()
-                section.body.layout().activate()
-            content_height = sum(section.sizeHint().height()
-                                 for section in visible)
-            if len(visible) > 1:
-                content_height += stack.spacing() * (len(visible)-1)
-            buttons = list(window.category_buttons.values())
-            rail_height = (sum(button.height() for button in buttons) +
-                           rail.spacing() * max(0, len(buttons)-1))
-            position = window.pos() if window.popup_positioned else anchor
-            current_screen = (window.screen() if window.popup_positioned else screen)
-            available = current_screen.availableGeometry()
-            margins = root.contentsMargins()
-            desired = (max(content_height, rail_height) + margins.top() + margins.bottom() +
-                       window.popup_titlebar.height() + root.spacing())
-            height = min(max(220, desired), max(220, available.height()-24))
-            window.resize(width, height)
-            window.move_popup(position, available.center())
-            window.popup_positioned = True
-        window.adjust_popup_size = adjust_popup_size
-        adjust_popup_size()
+        window.palette_height.anchor = cursor + QtCore.QPoint(10, 10)
+        window.palette_height.initial_screen = screen
+        window.popup_height = window.palette_height
+        window.palette_height.update_height()
         window.show()
         window.raise_()
         window.activateWindow()
-        QtCore.QTimer.singleShot(0, adjust_popup_size)
+        window.adjust_popup_size()
     elif cmds.about(batch=True):
+        window.palette_height.update_height()
         # Maya standalone has no main-window pointer for the mixin to parent to.
         QtWidgets.QWidget.setVisible(window, True)
     else:
+        window.palette_height.update_height()
         window.show(dockable=True, area='right', floating=False, retain=False,
                     width=340, minWidth=300, height=720, closeCallback=window.stop)
         if cmds.workspaceControl(UV_TOOLKIT_CONTROL, query=True, exists=True):

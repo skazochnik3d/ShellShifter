@@ -29,8 +29,7 @@ class ViewportData(om.MUserData):
     def __init__(self):
         super().__init__(False)
         self.source = None
-        self.points = om.MPointArray()
-        self.colors = om.MColorArray()
+        self.meshes = []
 
 
 class ViewportDrawOverride(omr.MPxDrawOverride):
@@ -60,21 +59,40 @@ class ViewportDrawOverride(omr.MPxDrawOverride):
         if data.source is source:
             return data
         data.source = source
-        if source is None:
-            data.points, data.colors = om.MPointArray(), om.MColorArray()
-        else:
-            data.points, data.colors = source.points, source.colors
+        data.meshes = [] if source is None else list(source.meshes)
         return data
 
     def addUIDrawables(self, obj_path, draw_manager, frame_context, data):
         state.VIEWPORT_CALLBACK_COUNT += 1
-        if not isinstance(data, ViewportData) or not len(data.points):
+        if not isinstance(data, ViewportData) or not data.meshes:
             return
         try:
             draw_manager.beginDrawable(omr.MUIDrawManager.kNonSelectable)
             try:
-                draw_manager.setDepthPriority(omr.MRenderItem.sDormantFilledDepthPriority)
-                draw_manager.mesh(omr.MUIDrawManager.kTriangles, data.points, color=data.colors)
+                # The layer lies on the shaded mesh; far from the camera the depth buffer cannot
+                # separate them and the mesh shows through in stripes. 80 removed them in
+                # changes/20261218-texel-live (1 to 40 did not); it also covers the wireframe.
+                draw_manager.setDepthPriority(80)
+                # Lit like the shaded mesh, so the form stays readable under the colors.
+                draw_manager.setPaintStyle(omr.MUIDrawManager.kShaded)
+                for mesh in data.meshes:
+                    for part in mesh.parts:
+                        if part.colors is None:
+                            draw_manager.setColor(om.MColor(part.rgba))
+                            draw_manager.mesh(omr.MUIDrawManager.kTriangles, part.points, normal=part.normals,
+                                              index=part.index)
+                        else:
+                            draw_manager.mesh(omr.MUIDrawManager.kTriangles, part.points, normal=part.normals,
+                                              color=part.colors, index=part.index)
+                if getattr(state, 'VIEWPORT_WIREFRAME', False):
+                    # Maya's wireframe lies under this layer: draw the colored faces' edges on top.
+                    draw_manager.setDepthPriority(85)
+                    draw_manager.setPaintStyle(omr.MUIDrawManager.kFlat)
+                    draw_manager.setColor(om.MColor((0., 0., 0., .45)))
+                    draw_manager.setLineWidth(1.)
+                    for mesh in data.meshes:
+                        if getattr(mesh, 'edges', None) is not None:
+                            draw_manager.mesh(omr.MUIDrawManager.kLines, mesh.edges)
                 state.VIEWPORT_DRAW_COUNT += 1
                 state.VIEWPORT_DRAW_ERROR = ''
             finally:
@@ -84,7 +102,7 @@ class ViewportDrawOverride(omr.MPxDrawOverride):
 
 
 def initializePlugin(obj):
-    plugin = om.MFnPlugin(obj, 'ShellShifter', '1.4.114', 'Any')
+    plugin = om.MFnPlugin(obj, 'ShellShifter', '1.4.265.2', 'Any')
     plugin.registerNode(TYPE_NAME, TYPE_ID, LivePreviewShape, lambda: None,
                         om.MPxNode.kLocatorNode, DRAW_CLASSIFICATION)
     omr.MDrawRegistry.registerDrawOverrideCreator(DRAW_CLASSIFICATION, DRAW_REGISTRANT,

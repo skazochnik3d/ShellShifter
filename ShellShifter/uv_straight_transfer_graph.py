@@ -237,14 +237,20 @@ def _source_uv_plugs(node):
     return plugs
 
 
+def default_uv_set(path):
+    shape=path if cmds.nodeType(path)=='mesh' else (cmds.listRelatives(path,shapes=True,noIntermediate=True,fullPath=True) or [path])[0]
+    indices=cmds.getAttr(shape+'.uvSet',multiIndices=True) or []
+    return cmds.getAttr('{}.uvSet[{}].uvSetName'.format(shape,indices[0])) if indices else None
+
+
 def validate_source_uv(spec,path,uv_set,link_cache=None):
     """The saved pre-pack UV must actually drive each original File node."""
     key=identity(path)
     for texture in spec['files']:
         texture_node=texture['node']
         if link_cache is None:
-            linked=[]
-            for plug in _source_uv_plugs(texture_node):
+            linked=[];plugs=_source_uv_plugs(texture_node);reported=bool(plugs)
+            for plug in plugs:
                 node=plug.split('.',1)[0]
                 if cmds.objExists(node) and identity(node)==key:linked.append(cmds.getAttr(plug))
         else:
@@ -254,7 +260,10 @@ def validate_source_uv(spec,path,uv_set,link_cache=None):
                     node=plug.split('.',1)[0]
                     if cmds.objExists(node):by_mesh.setdefault(identity(node),set()).add(cmds.getAttr(plug))
                 link_cache[texture_node]=by_mesh
-            linked=link_cache[texture_node].get(key,())
+            linked=link_cache[texture_node].get(key,());reported=bool(link_cache[texture_node])
+        if not reported:
+            # Maya leaves maps on hidden inputs out of uvLink; unlinked maps read the first UV set.
+            linked=(default_uv_set(path),)
         if uv_set not in linked:
             raise ValueError('Source texture '+texture['node']+' uses a different UV set on '+path+
                              '. Connect it to '+uv_set+'.')

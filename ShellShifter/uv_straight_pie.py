@@ -286,8 +286,8 @@ def radial_geometry(width, metrics, value=None):
 def ring_geometry(width, metrics, nodes, angles=None):
     """Fit wrapped labels around fixed gesture anchors, identically on both surfaces."""
     width = max(200, width)
-    reference = 256.
-    cap = 104.
+    reference = min(256., float(width))
+    cap = min(104., reference * .5 - 20.)
     radius = RADIAL_RADIUS
     center = QtCore.QPointF(reference*.5, radius+24.)
     regions = []
@@ -301,7 +301,7 @@ def ring_geometry(width, metrics, nodes, angles=None):
         padding = 74 if compound else 48 if node['kind'] == 'submenu' else 37
         requested = metrics.horizontalAdvance(node['label'])+padding
         anchor = anchors[index]
-        item_cap=96. if node.get('action') in ('flip_shells','rotate_shells') else cap
+        item_cap = min(96., cap) if node.get('action') in ('flip_shells', 'rotate_shells') else cap
         item_width = min(item_cap, max(104. if compound else 62., requested))
         text_bounds = metrics.boundingRect(QtCore.QRect(0, 0, int(item_width-padding), 1000),
                                           QtCore.Qt.TextWordWrap, node['label'])
@@ -510,6 +510,19 @@ def payload_node(payload, value):
     return found[0][found[1]], found
 
 
+def shift_ring(slots, direction):
+    """Free a slot by moving ring entries toward the nearest vacant direction."""
+    start, count = CLOCKWISE.index(direction), len(CLOCKWISE)
+    for distance in range(1, count):
+        for step in (1, -1):
+            if slots.get(CLOCKWISE[(start+step*distance) % count]) is None:
+                for offset in range(distance, 0, -1):
+                    slots[CLOCKWISE[(start+step*offset) % count]] = slots.get(CLOCKWISE[(start+step*(offset-1)) % count])
+                slots[direction] = None
+                return True
+    return False
+
+
 def put_slot(direction, payload, commit=True):
     value = layout()
     incoming, source = payload_node(payload, value)
@@ -521,14 +534,16 @@ def put_slot(direction, payload, commit=True):
     if old and (locate({'slots': {}, 'items': [old]}, incoming['id']) or
                 locate({'slots': {}, 'items': [incoming]}, old['id'])):
         raise ValueError('Move nested entries to an empty slot first.')
+    from_slot = source is not None and source[0] is value['slots']
+    # Ring entries make room by shifting along the ring; none is pushed into the list.
+    if old and not from_slot and not shift_ring(value['slots'], direction):
+        raise ValueError('The pie is full. Drag an entry out of the pie first.')
     if source:
         container, key = source
-        if old:
+        if old and from_slot:
             container[key] = old  # Dragging between occupied positions swaps them.
         else:
             detach(container, key)
-    elif old:
-        value['items'].append(old)  # Keep displaced entries available below the pie.
     value['slots'][direction] = incoming
     if commit:
         publish(value)

@@ -254,7 +254,10 @@ class PiePopup(QtWidgets.QWidget):
         return snapshot
 
     def start_transition(self, snapshot):
-        if snapshot is None:return
+        from uv_straight_preview import display_motion_enabled
+        if snapshot is None or not display_motion_enabled():
+            self.stop_transition()
+            return
         self.page_animation.start()
         self.canvas.update()
 

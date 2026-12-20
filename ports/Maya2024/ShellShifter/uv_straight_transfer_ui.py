@@ -49,11 +49,15 @@ class WrappingLabel(QtWidgets.QLabel):
 
     def setText(self,text):
         self._plain_text=str(text).replace('\u200b','')
-        # Backslashes and long asset names are not Qt word boundaries. Add
-        # invisible break opportunities, retaining the original text for callers.
-        wrapped=re.sub(r'([\\/_:.\-]|[^\s\\/_:.\-]{24})',lambda match:match[0]+'\u200b',self._plain_text)
-        super().setText(wrapped)
+        import uv_straight_language as language
+        language.show_message(self,self._plain_text)
         self.setToolTip(self._plain_text)
+
+    def render_message(self,text):
+        # Backslashes and long asset names are not Qt word boundaries. Add
+        # invisible break opportunities, retaining the original English text for callers.
+        wrapped=re.sub(r'([\\/_:.\-]|[^\s\\/_:.\-]{24})',lambda match:match[0]+'\u200b',text)
+        QtWidgets.QLabel.setText(self,wrapped)
 
     def text(self):return self._plain_text
 
@@ -84,9 +88,14 @@ class TransferProgress(QtWidgets.QDialog):
         super().__init__(None);self.prepare=prepare;self.cancel=threading.Event();self.worker=None
         self.result=self.error=None;self.started=time.monotonic()
         self.setWindowTitle('Texture Transfer');self.setWindowModality(QtCore.Qt.ApplicationModal);self.setMinimumWidth(360)
+        from uv_straight_pack_progress import PROGRESS_STYLE
+        self.setStyleSheet(PROGRESS_STYLE)
         layout=QtWidgets.QVBoxLayout(self);self.phase=WrappingLabel('Preparing materials…')
         self.bar=QtWidgets.QProgressBar();self.bar.setRange(0,0)
-        self.elapsed=QtWidgets.QLabel();self.stop=QtWidgets.QPushButton('Cancel');self.stop.clicked.connect(self.request_stop)
+        from uv_straight_language import MessageLabel
+        self.elapsed=MessageLabel();self.stop=QtWidgets.QPushButton('Cancel Transfer');self.stop.clicked.connect(self.request_stop)
+        from uv_straight_preview import DisplayButtonFeedback
+        DisplayButtonFeedback(self.stop)
         for widget in (self.phase,self.bar,self.elapsed,self.stop):layout.addWidget(widget)
         self.timer=QtCore.QTimer(self);self.timer.setInterval(100)
         self.timer.timeout.connect(lambda:self.elapsed.setText('Elapsed {:.1f} s'.format(time.monotonic()-self.started)))
@@ -185,7 +194,7 @@ def run(prepare):
 
 class TransferControls:
     def __init__(self,window,layout,resolution,enabled,spacing):
-        from uv_straight_preview import VisibleCheckBox
+        from uv_straight_preview import DisplaySwitch
         from uv_straight_icons import ActionButton
         self.window=window;self.enabled=enabled;self.spacing=spacing;self.controls={};self.rows=[]
         self.excluded=set();self.callbacks=[];self.node_callbacks=[];self.dirty=False
@@ -212,9 +221,14 @@ class TransferControls:
             widget.valueChanged.connect(lambda value,key=key:cmds.optionVar(intValue=(PREFIX+key,value)))
             self.controls[key]=widget;return widget
         width=spin('Width',resolution.value(),2,8192);height=spin('Height',resolution.value(),2,8192)
+        width.setAccessibleName('Output texture width')
+        height.setAccessibleName('Output texture height')
         width.setToolTip('Output texture width in pixels. Arrows double or halve it.')
         height.setToolTip('Output texture height in pixels. Arrows double or halve it.')
-        linked=VisibleCheckBox('Link');linked.setChecked(bool(saved('Linked',True)))
+        linked = DisplaySwitch('Link', compact=True)
+        linked.setFixedWidth(56)
+        linked.setAccessibleName('Link resolution')
+        linked.setChecked(bool(saved('Linked',True)))
         linked.setToolTip('Link output texture width and height.')
         linked.toggled.connect(lambda value:cmds.optionVar(intValue=(PREFIX+'Linked',int(value))))
         self.controls['Linked']=linked;row=QtWidgets.QHBoxLayout();row.addWidget(width,1);row.addWidget(QtWidgets.QLabel('×'));row.addWidget(height,1);row.addWidget(linked)
@@ -228,28 +242,37 @@ class TransferControls:
         advanced.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon);advanced.setArrowType(QtCore.Qt.RightArrow)
         content.addWidget(advanced);options=QtWidgets.QWidget();options_layout=QtWidgets.QGridLayout(options);options_layout.setContentsMargins(0,0,0,0)
         for line,(title,sign_key,packing_key) in enumerate((('Input','InputSign','InputRG'),('Output','OutputSign','OutputRG'))):
-            options_layout.addWidget(QtWidgets.QLabel(title),line,0)
+            options_layout.addWidget(QtWidgets.QLabel(title), line * 2, 0, 1, 2)
             system=QtWidgets.QComboBox();system.addItem('+Y (OpenGL)',1);system.addItem('−Y (DirectX)',-1)
+            system.setAccessibleName(title + ' normal-map direction')
             system.setToolTip('Normal-map green-channel direction: +Y (OpenGL) or −Y (DirectX).')
             system.setCurrentIndex(max(0,system.findData(int(saved(sign_key,1)))))
             system.currentIndexChanged.connect(lambda index,key=sign_key,box=system:cmds.optionVar(intValue=(PREFIX+key,box.currentData())))
             codec=QtWidgets.QComboBox();codec.addItem('RGB',False);codec.addItem('BC5 / RG',True);codec.setCurrentIndex(int(bool(saved(packing_key,False))))
             codec.setToolTip('Normal-map format: three RGB channels or two RG channels with blue reconstruction.')
             codec.currentIndexChanged.connect(lambda index,key=packing_key,box=codec:cmds.optionVar(intValue=(PREFIX+key,int(box.currentData()))))
-            options_layout.addWidget(system,line,1);options_layout.addWidget(codec,line,2)
+            codec.setAccessibleName(title + ' normal-map format')
+            options_layout.addWidget(system, line * 2 + 1, 0)
+            options_layout.addWidget(codec, line * 2 + 1, 1)
             self.controls[sign_key]=system;self.controls[packing_key]=codec
         note=WrappingLabel('Changing the normal map format creates a compatible material copy.')
         note.setToolTip("Changing a material's normal-map format creates a compatible copy.")
-        options_layout.addWidget(note,2,0,1,3)
+        options_layout.addWidget(note, 4, 0, 1, 2)
         options.hide();advanced.toggled.connect(options.setVisible)
         advanced.toggled.connect(lambda checked:advanced.setArrowType(QtCore.Qt.DownArrow if checked else QtCore.Qt.RightArrow))
         content.addWidget(options)
-        content.addWidget(QtWidgets.QLabel('Save Path'));row=QtWidgets.QHBoxLayout()
+        path_label = QtWidgets.QLabel('Save Path')
+        content.addWidget(path_label)
+        row = QtWidgets.QHBoxLayout()
         default=str(Path(cmds.workspace(query=True,rootDirectory=True))/'sourceimages'/'ShellShifter_Transfer')
         folder=QtWidgets.QLineEdit(str(saved('Directory',default)));folder.editingFinished.connect(lambda:cmds.optionVar(stringValue=(PREFIX+'Directory',folder.text())))
+        folder.setCursorPosition(0)
+        folder.setAccessibleName('Texture output folder')
+        path_label.setBuddy(folder)
         folder.setToolTip('Output folder for transferred textures.')
         browse=QtWidgets.QPushButton('…');browse.setMaximumWidth(28)
         browse.setToolTip('Choose an output folder for textures.')
+        browse.setAccessibleName('Browse for texture output folder')
         def choose():
             selected=QtWidgets.QFileDialog.getExistingDirectory(self.panel,'Save Path',folder.text())
             if selected:folder.setText(selected);cmds.optionVar(stringValue=(PREFIX+'Directory',selected))
@@ -264,13 +287,13 @@ class TransferControls:
         self.button=ActionButton('Transfer && Connect Textures','texture_transfer');self.button.clicked.connect(self.perform)
         self.button.setToolTip('Transfer available maps of enabled materials from source UVs to repacked UVs and connect the new files. Individual map errors produce warnings; other maps are saved. Yellow Ready with Warnings indicates partial availability. Gray materials are excluded. Other materials are preserved.')
         content.addWidget(self.button);self.status=WrappingLabel();content.addWidget(self.status)
-        layout.addWidget(self.panel);self.panel.setVisible(enabled.isChecked())
+        # The containing card owns visibility, including its closing animation.
+        layout.addWidget(self.panel)
         self.poll=QtCore.QTimer(self.panel);self.poll.setInterval(300);self.poll.timeout.connect(self.poll_refresh)
         self.panel.destroyed.connect(lambda *args:self.unwatch())
         enabled.toggled.connect(self.set_enabled)
         if enabled.isChecked():self.set_enabled(True)
     def set_enabled(self,value):
-        self.panel.setVisible(value)
         if value:self.watch();self.refresh()
         else:self.unwatch()
     def paint_state(self,item):
@@ -280,10 +303,11 @@ class TransferControls:
         states={'ready':'Ready','no_source':'UV Unchanged','incomplete':'Incomplete Source',
                 'completed':'Transferred','partial':'Ready with Warnings','no_textures':'No File Textures','changed':'Material Changed','material_error':'Material Error'}
         item.setData(0,ACTIVE_ROLE,active);item.setData(0,COLOR_ROLE,color)
-        item.setIcon(0,self.icons[color]);item.setText(1,'Transfer Disabled' if ready and not active else states.get(state,'Material Error'))
+        import uv_straight_language as language
+        item.setIcon(0,self.icons[color]);item.setText(1,language.message('Transfer Disabled' if ready and not active else states.get(state,'Material Error')))
         detail=item.data(0,QtCore.Qt.UserRole+2) or ''
         hint=('Click to cancel transfer.\n' if active else 'Transfer cancelled. Click to enable.\n') if ready else ''
-        item.setToolTip(0,hint+detail);item.setToolTip(1,hint+detail)
+        item.setToolTip(0,language.message(hint+detail));item.setToolTip(1,language.message(hint+detail))
     def toggle_material(self,item,column=0):
         if not item.data(0,QtCore.Qt.UserRole+1):return
         key=item.data(0,QtCore.Qt.UserRole)

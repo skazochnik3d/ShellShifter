@@ -8,13 +8,14 @@ from uv_straight_actions import tooltip_label
 
 
 class PieFooterButton(QtWidgets.QToolButton):
-    SIZE = 32
+    WIDTH = 116
+    HEIGHT = 26
 
     def __init__(self, parent):
         super().__init__(parent)
         self.dragging = self.drop_active = False
         self.setObjectName('pieAddRemoveButton')
-        self.setFixedSize(self.SIZE,self.SIZE)
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
         self.setCursor(QtCore.Qt.PointingHandCursor)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.set_mode(False)
@@ -22,7 +23,7 @@ class PieFooterButton(QtWidgets.QToolButton):
 
     def set_mode(self, dragging, drop_active=False):
         self.dragging,self.drop_active=bool(dragging),bool(drop_active)
-        title='Drop Here to Remove Function' if dragging else 'Add Function to Pie Menu'
+        title = 'Drop Here to Remove Action' if dragging else 'Add Pie Action'
         self.setToolTip('Drop here to remove the action' if dragging else 'Add an action to the marking menu')
         self.setAccessibleName(title)
         self.update()
@@ -39,15 +40,18 @@ class PieFooterButton(QtWidgets.QToolButton):
         painter=QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         rect=QtCore.QRectF(self.rect()).adjusted(1,1,-1,-1)
-        painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(QtGui.QColor('#424242' if self.isDown() else
-                                     '#626262' if self.underMouse() or self.drop_active else '#525252'))
-        painter.drawEllipse(rect)
+        border = '#83b5fb' if self.hasFocus() else '#866064' if self.drop_active else '#4b4b4b'
+        fill = ('#563239' if self.drop_active else '#303030' if self.isDown() else
+                '#484848' if self.underMouse() else '#373737')
+        painter.setPen(QtGui.QColor(border))
+        painter.setBrush(QtGui.QColor(fill))
+        painter.drawRoundedRect(rect, 8, 8)
         pen=QtGui.QPen(QtGui.QColor('#eeeeee'),1.6)
         pen.setCapStyle(QtCore.Qt.RoundCap)
         pen.setJoinStyle(QtCore.Qt.RoundJoin)
         painter.setPen(pen);painter.setBrush(QtCore.Qt.NoBrush)
-        center=rect.center();x,y=center.x(),center.y()
+        center = rect.center()
+        x, y = rect.left() + 13, center.y()
         if self.dragging:
             painter.drawLine(QtCore.QLineF(x-6,y-5,x+6,y-5))
             painter.drawRoundedRect(QtCore.QRectF(x-2,y-8,4,3),1,1)
@@ -57,9 +61,8 @@ class PieFooterButton(QtWidgets.QToolButton):
         else:
             painter.drawLine(QtCore.QLineF(x-6,y,x+6,y))
             painter.drawLine(QtCore.QLineF(x,y-6,x,y+6))
-        if self.hasFocus():
-            painter.setPen(QtGui.QPen(QtGui.QColor('#a0a0a0'),1,QtCore.Qt.DashLine))
-            painter.drawEllipse(rect.adjusted(2,2,-2,-2))
+        painter.drawText(rect.adjusted(24, 0, -5, 0), QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
+                         'Remove Action' if self.dragging else 'Add Pie Action')
         painter.end()
 
 
@@ -74,7 +77,7 @@ class NativePieCanvas(QtWidgets.QWidget):
         super().__init__(editor)
         self.editor = editor
         self.setObjectName('nativePieCanvas')
-        self.setMinimumWidth(240)
+        self.setMinimumWidth(200)
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.setContextMenuPolicy(QtCore.Qt.PreventContextMenu)
@@ -124,7 +127,7 @@ class NativePieCanvas(QtWidgets.QWidget):
         super().hideEvent(event)
 
     def reflow(self):
-        width = max(240, self.width())
+        width = max(200, self.width())
         metrics = QtGui.QFontMetrics(self.menu_font())
         self.regions, self.panels = [], []
         value = self.drag.proposal if hasattr(self, 'drag') and self.drag.proposal is not None else pie._layout
@@ -148,10 +151,11 @@ class NativePieCanvas(QtWidgets.QWidget):
             # Keep the trash target still while the existing live preview moves.
             if self.drag.source and not self.drag.footer_rect.isEmpty():
                 rect=self.drag.footer_rect
-                height=int(max(y+20,self.drag.original_height,rect.bottom()+12))
+                height = int(max(y + 10, self.drag.original_height, rect.bottom() + 3))
             else:
-                rect=QtCore.QRectF((self.width()-self.footer.SIZE)*.5,y+20,self.footer.SIZE,self.footer.SIZE)
-                height=int(rect.bottom()+12)
+                width = self.footer.width()
+                rect = QtCore.QRectF((self.width() - width) * .5, y + 9, width, self.footer.height())
+                height = int(rect.bottom() + 3)
             self.footer.setGeometry(rect.toRect())
             self.footer.show()
         else:
@@ -178,8 +182,7 @@ class NativePieCanvas(QtWidgets.QWidget):
         if not self.editor.editing or self.footer.isHidden():
             return False
         rect=self.drag.footer_rect if self.drag.source else QtCore.QRectF(self.footer.geometry())
-        delta=point-rect.center()
-        return delta.x()**2+delta.y()**2<=(rect.width()*.5+6)**2
+        return rect.adjusted(-5, -4, 5, 4).contains(point)
 
     def add_panel(self, nodes, y, parent, title, metrics):
         from uv_straight_icons import PATHS
@@ -302,13 +305,15 @@ class NativePieCanvas(QtWidgets.QWidget):
             painter.restore()
             return
         state = self.states.get(node['id'])
-        border=('#85bbdd' if selected else '#8bbc9a' if state else '#111111')
-        fill=('#486080' if selected else '#527d60' if state and hovered else
-              '#486b53' if state else '#5a6066' if hovered else '#494949')
+        border = '#85bbdd' if selected else '#111111'
+        fill = '#486080' if selected else '#5a6066' if hovered else '#494949' 
         painter.setPen(QtGui.QPen(QtGui.QColor(border), 1))
         painter.setBrush(QtGui.QColor(fill))
         painter.drawRoundedRect(rect,self.entry_radius(rect),self.entry_radius(rect))
-        start = rect.left()+6
+        compact_relax = (region.get('compound_part') and node.get('action') == 'relax'
+                         and rect.width() < 58)
+        inset = 2 if compact_relax else 6
+        start = rect.left() + inset
         from uv_straight_icons import PATHS, PIE_SIZE, paint_icon
         key = pie.icon_key(node)
         if region.get('compound_part') and node['action'] in ('relax_h','relax_v','rotate_angle'):key=None
@@ -316,20 +321,18 @@ class NativePieCanvas(QtWidgets.QWidget):
             paint_icon(painter,QtCore.QRectF(rect.center().x()-9,rect.center().y()-9,18,18),key)
             painter.restore();return
         if state is not None:
-            box = QtCore.QRectF(start, rect.center().y()-5, 10, 10)
-            painter.setPen(QtGui.QPen(QtGui.QColor('#b8b8b8'), 1))
-            painter.setBrush(QtGui.QColor('#373737'))
-            painter.drawRect(box)
-            if state:
-                painter.setPen(QtGui.QPen(QtGui.QColor('#eef2f6'), 1.5))
-                painter.drawPolyline(QtGui.QPolygonF([box.topLeft()+QtCore.QPointF(1, 5),
-                                                     box.topLeft()+QtCore.QPointF(4, 8),
-                                                     box.topLeft()+QtCore.QPointF(9, 2)]))
-            start += 15
+            box = QtCore.QRectF(start, rect.center().y() - 5.5, 20, 11)
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor('#4b91ed' if state else '#626262'))
+            painter.drawRoundedRect(box, 5.5, 5.5)
+            painter.setBrush(QtGui.QColor('#ffffff' if state else '#dedede'))
+            painter.drawEllipse(QtCore.QPointF(box.left() + (14.5 if state else 5.5), box.center().y()), 4, 4)
+            start += 24
         elif key in PATHS:
-            paint_icon(painter,QtCore.QRectF(start,rect.center().y()-PIE_SIZE*.5,PIE_SIZE,PIE_SIZE),key)
-            start += PIE_SIZE+4
-        right = rect.right()-6
+            size = 12 if compact_relax else PIE_SIZE
+            paint_icon(painter, QtCore.QRectF(start, rect.center().y() - size * .5, size, size), key)
+            start += size + (2 if compact_relax else 4)
+        right = rect.right() - inset
         if node['kind'] == 'submenu':
             painter.setPen(QtCore.Qt.NoPen)
             painter.setBrush(QtGui.QColor('#d6d6d6'))
@@ -603,7 +606,10 @@ class InlinePieEditor(QtWidgets.QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.canvas = NativePieCanvas(self)
+        self.canvas.background = None
         layout.addWidget(self.canvas)
+        from uv_straight_preview import DisplayButtonFeedback
+        DisplayButtonFeedback(self.canvas.footer)
         pie._clients.add(self)
         self.refresh()
         self.hide()
@@ -625,6 +631,9 @@ class InlinePieEditor(QtWidgets.QWidget):
 
     def open_functions(self, callback):
         if not self.editing:return
+        shortcuts = getattr(self.window, 'custom_keymaps', None)
+        if shortcuts is not None:
+            shortcuts.close_functions()
         if self.function_picker is not None and isValid(self.function_picker):
             self.function_picker.close()
         picker=FunctionPicker(self,callback)

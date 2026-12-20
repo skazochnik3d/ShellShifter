@@ -124,25 +124,32 @@ class CustomBindingsUI(QtWidgets.QWidget):
         self.window = window
         self.rows = {}
         self.function_picker = None
+        from uv_straight_keymaps import SHORTCUT_FIELD_WIDTH
+        from uv_straight_preview import PaletteDisclosure
         self.window.installEventFilter(self)
+        window.sections['settings'].installEventFilter(self)
+        self.picker_host = QtWidgets.QWidget(window)
+        self.picker_layout = QtWidgets.QVBoxLayout(self.picker_host)
+        self.picker_layout.setContentsMargins(0, 0, 0, 0)
+        self.picker_host.hide()
+        self.picker_reveal = PaletteDisclosure(self.picker_host, window)
         self.layout = QtWidgets.QVBoxLayout(self)
         self.layout.setContentsMargins(0, 0, 0, 0)
         self.layout.setSpacing(6)
-        from uv_straight_pie_preview import PieFooterButton
-        self.plus = PieFooterButton(self)
+        self.plus = QtWidgets.QPushButton('+ Add Hotkey', window)
+        self.plus.setFixedWidth(SHORTCUT_FIELD_WIDTH)
+        self.plus.setCheckable(True)
         self.plus.setAccessibleName('Add Hotkey')
         self.plus.setObjectName('addFunctionShortcut')
         self.plus.setToolTip('Add a shortcut for a ShellShifter action')
-        self.plus.clicked.connect(self.choose_function)
-        self.layout.addWidget(self.plus,0,QtCore.Qt.AlignHCenter)
-        self.plus.show()
+        self.plus.toggled.connect(self.toggle_functions)
         _clients.add(self)
         self.refresh()
         ensure_manager()
 
     def refresh(self):
-        from uv_straight_preview import VisibleCheckBox
-        from uv_straight_keymaps import BindingField
+        from uv_straight_preview import DisplaySwitch
+        from uv_straight_keymaps import BindingField, SHORTCUT_FIELD_WIDTH
         wanted = [record['action'] for record in _records]
         for action in list(self.rows):
             if action not in wanted:
@@ -158,15 +165,16 @@ class CustomBindingsUI(QtWidgets.QWidget):
                 row.setContentsMargins(0, 0, 0, 0)
                 row.setSpacing(6)
                 title = BY_ID[action][1]
-                widget.checkbox = VisibleCheckBox()
-                widget.checkbox.setText(QtGui.QFontMetrics(widget.checkbox.font()).elidedText(
-                    title, QtCore.Qt.ElideRight, 110))
+                widget.checkbox = DisplaySwitch(title, compact=True)
+                widget.checkbox.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+                widget.checkbox.setFixedHeight(26)
+                widget.checkbox.setAccessibleName('Enable ' + title + ' shortcut')
                 widget.checkbox.setToolTip(tooltip_label(BY_ID[action][0])+' · '+tooltip_label(BY_ID[action][1]))
-                widget.checkbox.setStyleSheet('QCheckBox:unchecked { color: #888888; }')
                 widget.checkbox.toggled.connect(lambda value, action=action: set_enabled(action, value))
                 widget.field = BindingField('custom')
-                widget.field.setMinimumWidth(70)
-                widget.field.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+                widget.field.setFixedWidth(SHORTCUT_FIELD_WIDTH)
+                widget.field.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
+                widget.field.setAccessibleName(title + ' shortcut')
                 # Capture edits into a shared draft. Apply Keymaps activates them.
                 widget.field.recorded.connect(lambda value, action=action: set_draft(action, value))
                 widget.field.setToolTip('Click to record a shortcut, then click Apply Keymaps. Custom mouse-button or wheel shortcuts require Ctrl, Alt or Shift.')
@@ -177,9 +185,9 @@ class CustomBindingsUI(QtWidgets.QWidget):
                 delete.setStyleSheet('QToolButton { color: #bcbcbc; font-size: 16px; } QToolButton:hover { color: #ff8e83; }')
                 delete.setToolTip("Remove the shortcut for action '"+tooltip_label(BY_ID[action][1])+'»')
                 delete.clicked.connect(lambda checked=False, action=action: remove(action))
-                row.addWidget(widget.checkbox)
-                row.addWidget(widget.field, 1)
+                row.addWidget(widget.checkbox, 1)
                 row.addWidget(delete)
+                row.addWidget(widget.field)
                 self.rows[action] = widget
                 self.layout.insertWidget(index, widget)
             widget = self.rows[action]
@@ -187,37 +195,55 @@ class CustomBindingsUI(QtWidgets.QWidget):
                 widget.checkbox.setChecked(record['enabled'])
             widget.field.setEnabled(record['enabled'])
             widget.field.set_value(_draft.get(action) or ('None', ''))
+        self.setVisible(bool(self.rows))
         self.updateGeometry()
         if hasattr(self.window, 'adjust_popup_size'):
             self.window.adjust_popup_size()
 
+    def toggle_functions(self, opened):
+        if opened:
+            self.choose_function()
+        else:
+            self.close_functions()
+
     def choose_function(self):
         from uv_straight_pie_catalog import FunctionPicker
-        self.close_functions()
         editor = self.window.pie_preview
         editor.close_functions()
-        picker = FunctionPicker(editor, add, draggable=False, title='Shortcut Functions',
-                                catalog=ASSIGNABLE_CATALOG, parent=self)
-        self.function_picker = picker
+        picker = self.function_picker
+        if picker is None:
+            picker = FunctionPicker(editor, self.add_function, draggable=False, title='Shortcut Functions',
+                                    catalog=ASSIGNABLE_CATALOG, parent=self.picker_host, embedded=True)
+            picker.dismissed.connect(self.close_functions)
+            self.picker_layout.addWidget(picker)
+            picker.show()
+            self.function_picker = picker
         added = {record['action'] for record in _records}
         for button in picker.buttons:
-            if button.action in added:
-                button.setEnabled(False)
-                button.setToolTip('Already added to Keymaps')
-        anchor = QtCore.QRect(self.window.mapToGlobal(QtCore.QPoint()), self.window.size())
-        picker.open_at(anchor)
+            button.setEnabled(button.action not in added)
+        picker.search.clear()
+        picker.filter_functions('')
+        with QtCore.QSignalBlocker(self.plus):
+            self.plus.setChecked(True)
+        self.picker_reveal.set_open(True)
+        picker.search.setFocus(QtCore.Qt.ShortcutFocusReason)
         return picker
 
-    def close_functions(self):
-        if self.function_picker is not None and isValid(self.function_picker):
-            self.function_picker.close()
+    def add_function(self, action):
+        add(action)
+        self.rows[action].field.setFocus(QtCore.Qt.ShortcutFocusReason)
 
-    def hideEvent(self, event):
-        self.close_functions()
-        super().hideEvent(event)
+    def close_functions(self):
+        picker = self.function_picker
+        focus = QtWidgets.QApplication.focusWidget()
+        if picker is not None and focus is not None and picker.isAncestorOf(focus) and self.plus.isVisible():
+            self.plus.setFocus(QtCore.Qt.ShortcutFocusReason)
+        with QtCore.QSignalBlocker(self.plus):
+            self.plus.setChecked(False)
+        self.picker_reveal.set_open(False)
 
     def eventFilter(self, watched, event):
-        if watched is self.window and event.type() in (QtCore.QEvent.Hide, QtCore.QEvent.HideToParent, QtCore.QEvent.Close):
+        if event.type() in (QtCore.QEvent.Hide, QtCore.QEvent.HideToParent, QtCore.QEvent.Close):
             self.close_functions()
         return super().eventFilter(watched, event)
 

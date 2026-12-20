@@ -7,6 +7,7 @@ import sys
 import uuid
 from array import array
 from copy import copy
+from itertools import chain
 from collections import deque
 from types import SimpleNamespace
 import maya.cmds as cmds
@@ -23,6 +24,9 @@ from uv_straight_distortion import DistortionMesh, VectorGeometry, shell_neutral
 from uv_straight_colors import DISTORTION_NEUTRAL, completion_tint, finished_visible
 from uv_straight_live_preview import LiveViewportPreview
 from uv_straight_move_overlaps import ORIGINAL_COLOR_OWNER
+# Mesh color sets add unrecorded history nodes; Undo of a modeling edit then
+# breaks the mesh. These colors are drawn by the VP2 layer instead.
+LIVE_LAYER_OWNERS = {ORIGINAL_COLOR_OWNER, 'texel_density', 'uv_groups'}
 from uv_straight_pin_cache import PinMeshCache,explicit_uv_ids
 
 
@@ -64,6 +68,7 @@ class LivePayload:
                                    if geometry_reference is not None else {})
         self.mesh_reference_keys = []
         self.reference_positions = []
+        self.point_signatures = []
         self.distortion_computes = 0
         self.distortion_hits = 0
         self.selected_ids = []
@@ -114,8 +119,10 @@ class LivePayload:
                         mesh.fn.getPoints(om.MSpace.kWorld)))
                     self.geometry_reference[mesh.name] = reference
                 self.reference_positions.append(reference[1])
+                self.point_signatures.append(_point_signature(mesh.fn))
             else:
                 self.reference_positions.append(None)
+                self.point_signatures.append(None)
             self.entries.append((mesh, tuple(counts), tuple(ids),
                                  uv._mark_data(mesh), build_payload([indexed]) if indexed else [], faces))
             marked = {i for group in uv._marks(mesh) for i in group['ids']}
@@ -185,6 +192,13 @@ class LivePayload:
             signature = (float(color_range), bool(include_triangles),
                          array('f', u).tobytes(), array('f', v).tobytes())
             cached = self.distortion_cache.get(index)
+            # Same UVs but moved vertices (Extrude drag, Move, Soft Select):
+            # the fixed reference is stale, so the caller rebuilds this mesh.
+            # UV edits skip this read, keeping UV drags as cheap as before.
+            if (cached is not None and cached[0] == signature and
+                    self.point_signatures[index] is not None and
+                    _point_signature(fn) != self.point_signatures[index]):
+                return None
             if cached is not None and cached[0] == signature:
                 result = cached[1]
                 self.distortion_hits += 1
@@ -387,6 +401,29 @@ def selected_mesh_shapes(with_paths=False):
     return (result, paths) if with_paths else result
 
 
+DISTORTION_ATTR = 'uvStraightDistortionApplied'
+
+
+def _point_signature(fn):
+    """Object-space vertices; object transforms keep the reference fixed."""
+    return array('f', chain.from_iterable(fn.getFloatPoints(om.MSpace.kObject))).tobytes()
+
+
+def applied_distortion_shapes():
+    """Visible meshes marked by Apply Distortion; shown without selection."""
+    shapes = []
+    for shape in cmds.ls('*.' + DISTORTION_ATTR, objectsOnly=True, long=True, recursive=True) or []:
+        try:
+            item = om.MSelectionList()
+            item.add(shape)
+            path = item.getDagPath(0)
+            if path.node().hasFn(om.MFn.kMesh) and path.isVisible() and not om.MFnDagNode(path).isIntermediateObject:
+                shapes.append(path.fullPathName())
+        except RuntimeError:
+            continue
+    return shapes
+
+
 def selected_guide_meshes(shapes,cache=None):
     """Build guides only on marked meshes; avoid flattening the scene's UVs."""
     import uv_straight as uv
@@ -523,8 +560,9 @@ class SceneDistortion:
                 before_computes, before_hits = cached.distortion_computes, cached.distortion_hits
                 result = cached.distortion_payloads(color_range, include_triangles=False)
                 if result is None:
-                    # Topology, UV sets or replaced DG objects invalidate only
-                    # their own mesh, without rebuilding unrelated geometry.
+                    # Topology, UV sets, moved vertices or replaced DG objects
+                    # invalidate only their own mesh and its reference shape.
+                    self.geometry_reference.pop(shape, None)
                     cached = self._build(shape)
                     self.meshes[shape] = cached
                     self.rebuilt = True
@@ -710,6 +748,8 @@ class QtAnnotations(QtCore.QObject):
         self.check_world_segments = []
         self.check_overlay_owner = None
         self.model_overlays = {}
+        self.group_tiles = []
+        self.group_tiles_input = None
         self.model_view_dirty = False
         self.viewport_helper = None
         self.viewport_helper_uuid = None
@@ -734,6 +774,7 @@ class QtAnnotations(QtCore.QObject):
         self.payload_builds = 0
         self.selection_key = None
         self.scope_shapes = ()
+        self.distortion_scope = None
         self.scope_paths = []
         self.scope_watch = {}
         self.guide_presence = {}
@@ -766,6 +807,9 @@ class QtAnnotations(QtCore.QObject):
         self.viewport_face_cache = {}
         self.viewport_recovery_pending = True
         self.uv_dragging = False
+        # The intensity slider is dragged in the palette, not on a mesh, so
+        # its mouse gesture may write viewport colors and drain queued meshes.
+        self.range_dragging = False
         self.live_viewport_preview = LiveViewportPreview()
         self.uv_drag_clock = QtCore.QElapsedTimer()
         self.uv_drag_clock.start()
@@ -830,7 +874,7 @@ class QtAnnotations(QtCore.QObject):
 
     def _load_viewport_plugin(self):
         name = 'uv_straight_live_draw_plugin'
-        expected = '1.4.114'
+        expected = '1.4.265.2'
         from uv_straight_native import _no_undo
         loaded = cmds.pluginInfo(name, query=True, loaded=True)
         if loaded and cmds.pluginInfo(name, query=True, version=True) != expected:
@@ -905,88 +949,37 @@ class QtAnnotations(QtCore.QObject):
         self._viewport_distortion_payload = value
 
     def _publish_viewport_distortion(self):
-        desired = self.viewport_override_payload
-        if desired is None and self.distortion_enabled:
-            desired = any(self.scene_distortion.face_colors_by_shape.get(shape)
-                          for shape in self.scene_distortion.ready_shapes)
-        if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton:
+        """Every face color goes through the live VP2 layer, never a mesh color set."""
+        override = self.viewport_override_payload
+        distortion = override is None and self.distortion_enabled
+        if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton and not self.range_dragging:
             self.viewport_color_pending = True
             self.viewport_publish_after = time.monotonic() + .016
-            if (self.uv_dragging and self.viewport_ready and self.distortion_enabled and
-                    self.viewport_override_payload is None):
-                self.live_viewport_preview.update(self.scene_distortion,
-                    self.viewport_face_cache, self.scene_distortion.updated_shapes)
+            if self.uv_dragging and self.viewport_ready and distortion:
+                self._show_distortion_layer()
             return
-        if time.monotonic() < self.viewport_publish_after:
+        if time.monotonic() < self.viewport_publish_after and not self.range_dragging:
             self.viewport_color_pending = True
             return
-        if self.viewport_recovery_pending:
-            self._restore_viewport_colors()
-        if desired and self.viewport_override_owner == ORIGINAL_COLOR_OWNER:
-            if self.viewport_color_shapes:
-                self._restore_viewport_colors()
-            if not self.viewport_ready:
-                self._load_viewport_plugin()
-                self._ensure_viewport_helper()
-            self.live_viewport_preview.set_faces(desired)
-            self.force_viewport_color = False
-            self.viewport_color_pending = False
-            self.viewport_display_clock.restart()
-            return
-        if desired is None:
-            self.viewport_color_pending = False
-            self._restore_viewport_colors()
-            self.live_viewport_preview.clear()
-            return
-        if not desired:
-            self.viewport_color_pending = False
-            self._restore_viewport_colors()
-            self.live_viewport_preview.clear()
-            return
-        check_display = self.force_viewport_color or self.viewport_display_clock.elapsed() >= 1000
-        display_ready = self.viewport_display_ready() if check_display else True
-        if (self.viewport_override_payload is None and self.distortion_enabled and
-                not self.force_viewport_color and self.viewport_color_fingerprint is not None and
-                display_ready):
-            active = {shape for shape in self.scene_distortion.ready_shapes
-                      if self.scene_distortion.face_colors_by_shape.get(shape)}
-            missing = self.viewport_color_shapes-active
-            if missing:
-                self._restore_viewport_colors(missing)
-            delta = [item for shape in self.viewport_dirty_shapes
-                     for item in self.scene_distortion.face_colors_by_shape.get(shape, ())]
-            if delta:
-                self._apply_viewport_colors(delta, replace=False)
-            self.viewport_dirty_shapes.clear()
-            self.viewport_color_pending = False
-            self.live_viewport_preview.clear()
-            if check_display:
-                self.viewport_display_clock.restart()
-            return
-        # Publish live values after the manipulator finishes. Writing mesh CPV
-        # while dragging can force upstream evaluation and revert a UV edit.
-        if self.viewport_override_payload is None and self.distortion_enabled:
-            desired = self.viewport_distortion_payload
-        fingerprint = tuple(desired)
-        if check_display and display_ready:
-            self.viewport_display_clock.restart()
-        if (fingerprint == self.viewport_color_fingerprint and
-                display_ready):
-            self.force_viewport_color = False
-            self.viewport_color_pending = False
-            self.live_viewport_preview.clear()
-            return
-        if check_display and not display_ready:
-            self.force_viewport_color = True
-        if fingerprint == self.viewport_color_fingerprint:
-            self.force_viewport_color = True  # Display switches need repair.
-        self._apply_viewport_colors(desired)
-        self.viewport_color_fingerprint = fingerprint
-        self.viewport_dirty_shapes.clear()
-        self.force_viewport_color = False
         self.viewport_color_pending = False
-        self.live_viewport_preview.clear()
+        self.force_viewport_color = False
         self.viewport_display_clock.restart()
+        if self.viewport_recovery_pending or self.viewport_color_shapes:
+            self._restore_viewport_colors()  # Color sets left by older versions.
+        if not override and not distortion:
+            self.live_viewport_preview.clear()
+            return
+        if not self.viewport_ready:
+            self._load_viewport_plugin()
+            self._ensure_viewport_helper()
+        if override:
+            self.live_viewport_preview.set_faces(override)
+        else:
+            self._show_distortion_layer()
+
+    def _show_distortion_layer(self):
+        scene = self.scene_distortion
+        self.live_viewport_preview.set_distortion(scene.face_colors_by_shape, scene.ready_shapes)
 
     @staticmethod
     def _color_attrs():
@@ -1054,7 +1047,10 @@ class QtAnnotations(QtCore.QObject):
                     restore_hidden = (marked and not show_finished and
                                       (state.get('current') or '').startswith('uvStraightDone_'))
                     sets = list(om.MFnMesh(path).getColorSetNames())
-                    if state['set'] in sets:
+                    history = cmds.listConnections(shape + '.inMesh', source=True, destination=False)
+                    if state['set'] in sets and history:
+                        sets.remove(state['set'])  # Deleting it would add an unrecorded history node.
+                    elif state['set'] in sets:
                         cmds.polyColorSet(shape, delete=True, colorSet=state['set'])
                         sets.remove(state['set'])
                     elif restore_hidden:
@@ -1078,7 +1074,7 @@ class QtAnnotations(QtCore.QObject):
                         else:
                             plugs[name].setInt(value)
                     cmds.deleteAttr(shape + '.' + attr)
-                    if (marked and show_finished) or restore_hidden:
+                    if ((marked and show_finished) or restore_hidden) and not history:
                         import uv_straight as uv
                         uv._done_fill(shape, show_finished, keep_mark=True)
                     if not (show_finished and marked) and dependency.hasAttribute('uvStraightCheckerState'):
@@ -1092,111 +1088,33 @@ class QtAnnotations(QtCore.QObject):
             self.viewport_face_cache.pop(shape, None)
         self.viewport_color_fingerprint = None
 
-    def _apply_viewport_colors(self, payload, replace=True):
-        """Display preview colors through Maya's native mesh color sets."""
-        distortion = self.viewport_override_owner is None
-        grouped = {}
-        for shape, face, rgba in payload:
-            # Maya converts components to floats once when building MColorArray.
-            grouped.setdefault(shape, {})[int(face)] = tuple(rgba)
-        neutral = set()
-        if distortion:
-            neutral = {shape for shape, faces in grouped.items()
-                       if all(color == DISTORTION_NEUTRAL for color in faces.values())}
-            for shape in neutral:
-                del grouped[shape]
-        missing = (self.viewport_color_shapes.difference(grouped) if replace else
-                   self.viewport_color_shapes.intersection(neutral))
-        if missing:
-            self._restore_viewport_colors(missing)
-        show_finished = bool(grouped) and distortion and finished_visible()
-        attr = 'uvStraightViewportPreviewState'
-        from uv_straight_native import _no_undo
-        with _no_undo():
-            for shape, faces in grouped.items():
-                try:
-                    _, path, plugs = self._viewport_plugs(shape)
-                    fn = om.MFnMesh(path)
-                    dependency = om.MFnDependencyNode(path.node())
-                except (RuntimeError, ValueError):
-                    continue
-                if distortion and len(faces) < fn.numPolygons:
-                    # Unmapped faces must also preserve their base material.
-                    faces = {**dict.fromkeys(range(fn.numPolygons), DISTORTION_NEUTRAL), **faces}
-                if show_finished and dependency.hasAttribute('uvStraightDoneFillBackup'):
-                    faces = {face: completion_tint(rgba) for face, rgba in faces.items()}
-                if (not self.force_viewport_color and
-                        self.viewport_face_cache.get(shape) == faces):
-                    continue
-                sets = list(fn.getColorSetNames())
-                if not dependency.hasAttribute(attr):
-                    state = {name: (plugs[name].asString() if name == 'displayColorChannel' else
-                                    plugs[name].asInt() if name == 'materialBlend' else
-                                    plugs[name].asBool()) for name in self._color_attrs()}
-                    state['current'] = fn.currentColorSetName() if sets else None
-                    state['set'] = 'uvStraightPreview_' + uuid.uuid4().hex[:12]
-                    cmds.addAttr(shape, longName=attr, dataType='string', hidden=True)
-                    cmds.setAttr(shape + '.' + attr, json.dumps(state), type='string')
-                else:
-                    state = json.loads(dependency.findPlug(attr, False).asString())
-                if (state['set'] in sets and state['set'].startswith('uvStraightPreview_')
-                        and fn.getColorRepresentation(state['set']) != om.MFnMesh.kRGB):
-                    cmds.polyColorSet(shape, delete=True, colorSet=state['set'])
-                    sets.remove(state['set'])
-                write_colors = (self.viewport_face_cache.get(shape) != faces or
-                                state['set'] not in sets)
-                if state['set'] not in sets:
-                    cmds.polyColorSet(shape, create=True, colorSet=state['set'],
-                                      representation='RGB')
-                if fn.currentColorSetName() != state['set']:
-                    cmds.polyColorSet(shape, currentColorSet=True, colorSet=state['set'])
-                if write_colors:
-                    # Refresh the function set after native color-set commands,
-                    # reusing the already validated DAG path.
-                    fn = om.MFnMesh(path)
-                    previous = (self.viewport_face_cache.get(shape, {})
-                                if state['set'] in sets else {})
-                    polygon_count = fn.numPolygons
-                    changed_ids = sorted(face for face, rgba in faces.items()
-                                         if previous.get(face) != rgba and
-                                         0 <= face < polygon_count)
-                    if changed_ids:
-                        colors = om.MColorArray([faces[face] for face in changed_ids])
-                        fn.setFaceColors(colors, om.MIntArray(changed_ids), om.MFnMesh.kRGB)
-                    self.viewport_face_cache[shape] = dict(faces)
-                plugs['displayColors'].setBool(True)
-                # Modulate2X makes neutral .5 invisible over the assigned
-                # material or checker. Diagnostic overrides still use Overwrite.
-                blend = 6 if distortion else 0
-                plugs['materialBlend'].setInt(blend)
-                self.viewport_display[shape] = (state['set'], blend)
-                plugs['displayColorChannel'].setString('Diffuse')
-                plugs['displayColorAsGreyScale'].setBool(False)
-                for channel in ('Red', 'Green', 'Blue'):
-                    plugs['display' + channel + 'ColorChannel'].setBool(True)
-        if replace:
-            self.viewport_color_shapes = set(grouped)
-        else:
-            self.viewport_color_shapes.update(grouped)
-
     def set_viewport_override(self, payload, owner):
         if owner!='uv_groups':self.group_uv_payload=None
-        self.live_viewport_preview.clear()
+        # No clear(): the layer replaces its colors itself, and a cleared layer
+        # stays empty while the mouse is down (texel contrast slider).
         self.viewport_override_payload = list(payload)
         self.viewport_override_owner = str(owner)
         self.force_viewport_color = True
+        if (self.viewport_ready and not self.changes.previewing and
+                QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton):
+            try:
+                self.live_viewport_preview.set_faces(self.viewport_override_payload)
+            except (RuntimeError, ValueError) as error:
+                self.viewport_error = str(error)
         self._safe_publish_viewport()
 
     def clear_viewport_override(self, owner=None):
         if owner is not None and owner != self.viewport_override_owner:
             return
-        release_helper = (self.viewport_override_owner == ORIGINAL_COLOR_OWNER and
+        release_helper = (self.viewport_override_owner in LIVE_LAYER_OWNERS and
                           not self.distortion_enabled and not self.scene_suspended and
                           QtWidgets.QApplication.mouseButtons() == QtCore.Qt.NoButton)
         self.viewport_override_payload = None
         self.viewport_override_owner = None
         if release_helper:
-            self._remove_viewport_helper()
+            # Undo can still reference this node through an Isolate Select set;
+            # deleting it unrecorded crashes Maya on the next Undo.
+            self.live_viewport_preview.clear()
             self.viewport_ready = False
         self.force_viewport_color = True
         self._safe_publish_viewport()
@@ -1512,7 +1430,7 @@ class QtAnnotations(QtCore.QObject):
             self.changes.invalidate()  # Discover the first newly assigned guide.
         started = time.perf_counter()
         self.refresh()
-        if self.viewport_override_owner == ORIGINAL_COLOR_OWNER or self.viewport_display_clock.elapsed() >= 1000:
+        if self.viewport_override_owner in LIVE_LAYER_OWNERS or self.viewport_display_clock.elapsed() >= 1000:
             self._safe_publish_viewport()
         # Keep idle polling sparse; UV drags and explicit ShellShifter actions
         # schedule their own live refreshes.
@@ -1620,9 +1538,11 @@ class QtAnnotations(QtCore.QObject):
                     self.distortion_pending = False
                 else:
                     previous_shapes = set(self.scene_distortion.shapes)
-                    scope_changed = self.scene_distortion.update_scope(selected_shapes)
+                    if self.changes.scope_dirty or self.distortion_scope is None:
+                        self.distortion_scope = tuple(sorted(selected_shape_set.union(applied_distortion_shapes())))
+                    scope_changed = self.scene_distortion.update_scope(self.distortion_scope)
                     self.distortion_all_dirty |= self.changes.all_dirty
-                    self.distortion_invalid_shapes.update(selected_shape_set-previous_shapes)
+                    self.distortion_invalid_shapes.update(set(self.distortion_scope)-previous_shapes)
                     self.distortion_invalid_shapes.update(self.changes.dirty_shapes)
                     if scope_changed:
                         self.force_viewport_color = True
@@ -1677,16 +1597,17 @@ class QtAnnotations(QtCore.QObject):
                     combined_payload = self.payload + self.check_uv_payload
                     group_colors=getattr(self,'group_uv_payload',None)
                     surface_colors=self.distortion_payload if group_colors is None else group_colors
-                    if layer is None and (combined_payload or surface_colors or
+                    if layer is None and (combined_payload or surface_colors or self.group_tiles or
                                           self.picker_active):
                         layer = self._attach(editor)
                     if layer is not None:
                         layer.set_payload(combined_payload)
                         layer.set_selected_points(self.selected_pin_points)
+                        layer.set_tiles(self.group_tiles)
                         layer.set_distortion(surface_colors, groups=(
                             getattr(self.scene_distortion, 'selected_uv_groups', {})
                             if group_colors is None and self.distortion_enabled else None if group_colors is not None else {}))
-                        if not (combined_payload or surface_colors or
+                        if not (combined_payload or surface_colors or self.group_tiles or
                                 self.picker_active):
                             self._remove(editor)
                 except (RuntimeError, ValueError) as error:
@@ -1752,6 +1673,7 @@ class QtAnnotations(QtCore.QObject):
         if self.distortion_enabled and enabled and color_range is not None:
             value = max(.01, float(color_range))
             if value != self.distortion_range:
+                self.range_dragging = QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton
                 self.distortion_range = value
                 cmds.optionVar(floatValue=('uvStraightDistortionRange', value))
                 self.force_distortion = True
@@ -1780,11 +1702,15 @@ class QtAnnotations(QtCore.QObject):
     def invalidate_view(self):
         self.view_dirty = True
 
-    def uv_input(self, event):
+    def uv_input(self, layer, event):
+        """True keeps the event from the Maya tool."""
+        if self.group_tiles_input is not None and self.group_tiles_input(layer, event):
+            return True
         if event.type() == QtCore.QEvent.MouseMove:
             if (event.buttons() & (QtCore.Qt.LeftButton | QtCore.Qt.MiddleButton) and
                     not event.modifiers() & QtCore.Qt.AltModifier):
                 self.uv_input_revision += 1
+        return False
 
     def _history_ready(self):
         if self.changes.history_revision != self.history_revision:
@@ -1843,7 +1769,9 @@ class QtAnnotations(QtCore.QObject):
                 dragging = dragging and (over_uv or self.uv_dragging)
             # Let UV drags update live, but never put scene-wide work in the
             # middle of model-view navigation or other mouse gestures.
-            if mouse_busy and not dragging:
+            if self.range_dragging and not mouse_busy:
+                self.range_dragging = False
+            if mouse_busy and not dragging and not self.range_dragging:
                 if over_uv:
                     self._update_uv_projection(False)
                 return
@@ -1881,7 +1809,7 @@ class QtAnnotations(QtCore.QObject):
             if self.changes.dirty or pending_due:
                 self.changes.dirty = True
                 self.refresh()
-            if self.viewport_color_pending and not mouse_busy:
+            if self.viewport_color_pending and (not mouse_busy or self.range_dragging):
                 self._safe_publish_viewport()
             self._update_uv_projection(changed)
         except (RuntimeError, ValueError) as error:
@@ -1892,7 +1820,7 @@ class QtAnnotations(QtCore.QObject):
         layers = [layer for layer in self.editors.values()
                   if isValid(layer) and isValid(layer.viewport)
                   and layer.viewport.isVisible() and
-                  (layer.payload or layer.distortion or self.picker_active)]
+                  (layer.payload or layer.distortion or layer.tiles or self.picker_active)]
         if not layers:
             return
         # Never query MPxTexContext on an idle timer or from paintEvent.
@@ -2008,7 +1936,7 @@ class QtAnnotations(QtCore.QObject):
                 'uv_error': self.uv_error,
                 'viewport_color_pending': self.viewport_color_pending,
                 'uv_drag_active': self.uv_dragging,
-                'live_preview_faces': sum(len(item[0]) for item in self.live_viewport_preview.groups.values()),
+                'live_preview_faces': sum(len(item[0][0]) for item in self.live_viewport_preview.groups.values()),
                 'distortion_range': self.distortion_range,
                 'viewport_override': self.viewport_override_owner,
                 'check_overlay': self.check_overlay_owner,

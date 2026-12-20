@@ -291,6 +291,10 @@ def trial(boxes, triangles, scale, grid, gap, margin, rotate, static_triangles,
     return positions,turns
 
 
+# More steps per read waste work after a lane stalls; fewer leave the GPU idle.
+CHAIN_STEPS=16
+
+
 def _remember_failure(monitor,failure):
     """Retain diverse nearly complete candidates instead of recent noise."""
     failures=monitor.failed_orders
@@ -305,6 +309,35 @@ def _remember_failure(monitor,failure):
     failures.append(failure)
     failures.sort(key=lambda f:(-f['placed'],f['scale']))
     del failures[16:]
+
+
+def _chain_layouts(boxes,orders,layouts,scale,grid,gap,margin,rotate,monitor,backend):
+    """Fill every lane independently; the GPU runs CHAIN_STEPS shells between host reads."""
+    failures=[];cursors=[0]*len(orders)
+    def record(slot,index,x,y,turn):
+        layouts[slot][0][index]=_cell_origin(boxes[index],scale,grid,x,y,turn)
+        layouts[slot][1][index]=turn;cursors[slot]+=1
+    try:
+        while True:
+            lanes=[order[at:at+CHAIN_STEPS] if layout is not None else [] for order,at,layout in zip(orders,cursors,layouts)]
+            if not any(lanes):break
+            monitor.update('Packing layouts in parallel',min(at for at,lane in zip(cursors,lanes) if lane),len(boxes))
+            retry=[None]*len(orders)
+            for slot,(lane,found) in enumerate(zip(lanes,backend.place_chain(lanes,scale,gap,margin,rotate,monitor))):
+                for index,location in zip(lane,found):record(slot,index,*location)
+                if len(found)<len(lane):retry[slot]=lane[len(found)]
+            if all(index is None for index in retry):continue
+            # The sampled scan missed: the complete one decides, as before.
+            for slot,(index,location) in enumerate(zip(retry,backend.place_many(retry,scale,gap,margin,rotate,monitor))):
+                if index is None:continue
+                if location is not None:record(slot,index,*location);continue
+                failures.append((cursors[slot],slot,index));layouts[slot]=None
+    finally:
+        for placed,slot,index in sorted(failures):
+            monitor.finish_attempt(False)
+            _remember_failure(monitor,dict(scale=scale,order=tuple(orders[slot]),index=index,placed=placed,
+                                           objective=backend.lane_mode(slot,index,rotate)))
+    backend.current_modes=[backend.lane_mode(slot,order[-1],rotate) for slot,order in enumerate(orders)]
 
 
 def trial_many(boxes,triangles,scale,grid,gap,margin,rotate,static_triangles,
@@ -325,7 +358,10 @@ def trial_many(boxes,triangles,scale,grid,gap,margin,rotate,static_triangles,
         gap_cells,margin_cells=math.ceil(gap*grid),math.ceil(margin*grid)
         pending=[]
         sequence=max(1,min(8,int(getattr(backend,'sequence_steps',1))))
-        for placed in range(len(boxes)):
+        chained=(sequence==1 and not monitor.tail_size and hasattr(backend,'can_chain') and
+                 backend.can_chain(len(orders)))
+        if chained:_chain_layouts(boxes,orders,layouts,scale,grid,gap_cells,margin_cells,rotate,monitor,backend)
+        for placed in range(0 if chained else len(boxes)):
             monitor.update('Packing layouts in parallel',placed,len(boxes))
             indices=[order[placed] if layout is not None else None for order,layout in zip(orders,layouts)]
             if not pending:
@@ -552,7 +588,7 @@ def search(boxes, triangles, areas, gap, margin, rotate, static_triangles, monit
     if large_gpu:
         # A rectangle seed is only a safe floor, not a dense contour layout.
         # Obtain useful scale cheaply before paying for 4K/8K contour masks.
-        stages=list(dict.fromkeys((min(grid,1024),min(grid,2048),grid)))
+        stages=list(dict.fromkeys((min(grid,2048),grid)))
     elif len(boxes)>200 and grid>1024 and monitor.best is None:
         stages=[1024,grid]
     if resumed:stages=[]

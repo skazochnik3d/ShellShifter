@@ -437,6 +437,18 @@ def _active_preview_blend(shape):
     return 0  # Texel Density and other explicit layers keep exact colors.
 
 
+def _broken_preview(shape):
+    if _state(shape) is None:
+        # Checker SGs without state would be snapshotted as "original" materials.
+        return any(cmds.attributeQuery(ORIGINAL, node=sg, exists=True)
+                   for sg in cmds.listConnections(shape, type='shadingEngine') or [])
+    try:
+        _preview_network(shape)
+    except ValueError:
+        return True
+    return False
+
+
 def apply(tiles=16, style=None, *, existing_only=False):
     import uv_straight as uv
     from uv_straight_colors import finished_visible
@@ -445,9 +457,14 @@ def apply(tiles=16, style=None, *, existing_only=False):
     if tiles is not None:
         tiles = _tiling(tiles)
     shapes = _meshes()
+    # Detach, separate or duplicate can leave a mesh with a split or orphaned
+    # checker graph. Restore its original materials and apply a fresh checker.
+    broken = [shape for shape in shapes if _broken_preview(shape)]
+    if broken:
+        remove(shapes=broken)
     states = {shape: _state(shape) for shape in shapes}
     if existing_only:
-        shapes = [shape for shape in shapes if states[shape] is not None]
+        shapes = [shape for shape in shapes if states[shape] is not None or shape in broken]
         if not shapes:
             _remember_style(style)
             return 0
@@ -593,13 +610,13 @@ def resize(tiles=None, factor=None):
     return len(shapes)
 
 
-def remove():
+def remove(*, shapes=None):
     import uv_straight as uv
     from uv_straight_colors import finished_visible
     show_finished = finished_visible()
     plans=[]
     original_groups = {}
-    for shape in _meshes():
+    for shape in (_meshes() if shapes is None else shapes):
         state=_state(shape)
         if state is None:
             # Combine/separate or transferred assignments can retain checker SGs

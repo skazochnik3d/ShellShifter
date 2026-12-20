@@ -24,7 +24,9 @@ def automatic_precision(resolution):
 
 
 def build_packing_controls(window, layout, button):
-    from uv_straight_preview import VisibleCheckBox, CheckerPatternComboBox, CONTROL_SPACING
+    from uv_straight_preview import (
+        CONTROL_SPACING, DisplayComboBox, DisplaySwitch, PaletteDisclosure, palette_card, style_palette_action,
+    )
     import uv_straight as uv
     layout.setAlignment(QtCore.Qt.AlignTop)
     controls = {}
@@ -33,7 +35,7 @@ def build_packing_controls(window, layout, button):
     import json
     from pathlib import Path
     keys=('Resolution','Area','Spacing','Margin','SearchSeconds','Iterations',
-          'Normalize','Rotate','Keep_Stacks','Cpu_Assist','Spread_Small','Transfer','TransferMode','TileU','TileV')
+          'Normalize','Rotate','Keep_Stacks','Spread_Small','Transfer','TransferMode','TileU','TileV')
     settings_path=Path(cmds.internalVar(userPrefDir=True))/'ShellShifterPacking.json'
     try:
         persisted=json.loads(settings_path.read_text(encoding='utf8'))
@@ -71,13 +73,28 @@ def build_packing_controls(window, layout, button):
             cmds.optionVar(stringValue=(PREFIX+'Area', value))
         return value
 
-    fields=QtWidgets.QGridLayout();fields.setSpacing(CONTROL_SPACING)
-    fields.setColumnStretch(1,1);fields.setColumnStretch(3,1);layout.addLayout(fields)
-    positions={'Size':(0,0),'UV Area':(0,2),'Gap':(1,0),'Margin':(1,2),'Time':(2,0),'Iters':(2,2)}
+    preferences, preference_layout = palette_card(window, 'packingParameters')
+    fields = QtWidgets.QGridLayout()
+    fields.setHorizontalSpacing(8)
+    fields.setVerticalSpacing(3)
+    fields.setColumnStretch(0, 1)
+    fields.setColumnStretch(1, 1)
+    preference_layout.addLayout(fields)
+    positions = {'Size': (0, 0), 'UV Area': (0, 1), 'Gap': (2, 0),
+                 'Margin': (2, 1), 'Time': (4, 0), 'Iters': (4, 1)}
+    accessible = {'Size': 'Packing texture size', 'UV Area': 'Packing UV area',
+                  'Gap': 'Shell gap in pixels', 'Margin': 'Tile margin in pixels',
+                  'Time': 'Packing time limit', 'Iters': 'Packing iteration limit'}
     def row(title,widget):
         r,c=positions[title];widget.setMinimumWidth(0)
         widget.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Fixed)
-        fields.addWidget(QtWidgets.QLabel(title),r,c);fields.addWidget(widget,r,c+1)
+        label = QtWidgets.QLabel(title)
+        label.setProperty('displayFieldLabel', True)
+        label.setBuddy(widget)
+        widget.setAccessibleName(accessible[title])
+        widget.setFixedHeight(27)
+        fields.addWidget(label, r, c)
+        fields.addWidget(widget, r + 1, c)
 
     resolution = PowerOfTwoSpinBox()
     resolution.setRange(2, 8192);resolution.setKeyboardTracking(False)
@@ -87,7 +104,7 @@ def build_packing_controls(window, layout, button):
     row('Size', resolution)
     controls['resolution'] = resolution
     from uv_straight_pack_area import AREA_CHOICES
-    area = CheckerPatternComboBox()
+    area = DisplayComboBox()
     area.setObjectName('packingUVArea')
     area.setStyleSheet(
         'QComboBox#packingUVArea { padding-right: 4px; }'
@@ -126,31 +143,40 @@ def build_packing_controls(window, layout, button):
         spin.setMinimumWidth(spin.fontMetrics().horizontalAdvance('4095.0 px') + 28)
         controls[key] = spin
 
+    ordered_fields = (resolution, area, controls['spacing'], controls['margin'], seconds, iterations)
+    for previous, following in zip(ordered_fields, ordered_fields[1:]):
+        QtWidgets.QWidget.setTabOrder(previous, following)
+
     def clamp_spacing(value):
         for key in ('spacing', 'margin'):
             controls[key].setMaximum(value*min(AREA_CHOICES[area.currentIndex()][2])*.5-.1)
     clamp_spacing(resolution.value())
     resolution.valueChanged.connect(clamp_spacing)
     area.currentIndexChanged.connect(lambda index:clamp_spacing(resolution.value()))
-    flags=QtWidgets.QGridLayout();flags.setSpacing(CONTROL_SPACING);layout.addLayout(flags)
+    flags=QtWidgets.QGridLayout();flags.setSpacing(CONTROL_SPACING);preference_layout.addLayout(flags)
     for number,(key, title, hint) in enumerate((
             ('normalize', 'Density', "On: normalize ungrouped shells to the base density. Off: retain their original relative sizes. Texel Group targets apply in both modes. The packer scales the complete layout together to fit."),
             ('rotate', 'Rotation', 'Allow 90-degree rotations for tighter packing. Packing favors horizontal elongated shells when Rotation is enabled. UV Stacks rotate as units. Shell shapes and mirrored orientation are preserved.'),
-            ('keep_stacks', 'UV Stacks', 'Preserve all UV overlaps: full, partial and nested. Shells connected by overlapping area move, rotate and scale as a group. Partial group selection includes overlapping visible shells on selected meshes. Spacing is measured between groups. Density normalization uses one shared factor.'),
-            ('cpu_assist', 'CPU Assist', 'Run up to 4 CPU searches alongside the GPU.\nRequires Time ≥ 5 s and unlimited Iters.'),
+            ('keep_stacks', 'UV Stacks', 'Keep UV overlaps as stacks when at least 80% of the larger shell is covered; shells that only touch or slightly overlap pack separately. Stacked shells move, rotate and scale as a group. Partial group selection includes overlapping visible shells on selected meshes. Spacing is measured between groups. Density normalization uses one shared factor.'),
             ('spread_small', 'Fill Gaps', 'After packing, fill free pockets: redistribute compact small shells, then fit narrow strips and small L-shaped shells into remaining gaps. Placement uses actual outlines and preserves minimum Gap/Margin. Large shells, scale and rotations remain unchanged. With UV Stacks, stacks move as units. This pass takes up to 10 seconds and changes distribution, not total occupied area.'))):
-        check = VisibleCheckBox(title)
+        check = DisplaySwitch(title, chip=True)
+        check.setProperty('packingSwitch', True)
         check.setToolTip(hint)
         check.setChecked(bool(saved(key.title(), key != 'spread_small')))
         check.toggled.connect(lambda checked, key=key: cmds.optionVar(intValue=(PREFIX+key.title(), int(checked))))
         flags.addWidget(check,number//2,number%2)
         controls[key] = check
 
-    def transfer_separator(name):
-        line=QtWidgets.QFrame();line.setObjectName(name);line.setFixedHeight(1)
-        line.setStyleSheet('background: #4b4b4b; border: 0;');layout.addWidget(line)
-    transfer_separator('packingTransferSeparatorTop')
-    source=VisibleCheckBox('Texture Transfer')
+    # Commands lead the panel; parameters and Texture Transfer follow (approved 2026-12-10).
+    commands, commands_layout = palette_card(window, 'packingCommands')
+    layout.addWidget(commands)
+    layout.addWidget(preferences)
+    transfer_card, transfer_layout = palette_card(window, 'packingTransferSwitch')
+    layout.addWidget(transfer_card)
+    transfer_details, details_layout = palette_card(window, 'packingTransfer', 'Transfer Settings')
+    layout.addWidget(transfer_details)
+    source=DisplaySwitch('Texture Transfer', chip=True)
+    source.setProperty('paletteTitleSwitch', True)
     source.setToolTip(
         'Rebuild textures for a new UV layout.\n'
         'Same Mesh: enable before Pack UVs to save the original UVs.\n'
@@ -158,8 +184,9 @@ def build_packing_controls(window, layout, button):
         'Choose a resolution and output folder, then click Transfer & Connect Textures.')
     source.setChecked(bool(saved('Transfer',True)))
     source.toggled.connect(lambda checked:cmds.optionVar(intValue=(PREFIX+'Transfer',int(checked))))
-    layout.addWidget(source);controls['transfer']=source
-    transfer_mode=CheckerPatternComboBox()
+    transfer_layout.addWidget(source)
+    controls['transfer'] = source
+    transfer_mode=DisplayComboBox()
     transfer_mode.setObjectName('textureTransferMode')
     transfer_mode.addItem('Transfer to Same Mesh','same')
     transfer_mode.addItem('Transfer to Duplicate Mesh','duplicate')
@@ -167,11 +194,15 @@ def build_packing_controls(window, layout, button):
     def restore_transfer_mode():
         index=transfer_mode.findData(saved('TransferMode','same'))
         transfer_mode.setCurrentIndex(max(0,index))
-        transfer_mode.setVisible(source.isChecked())
     restore_transfer_mode()
-    layout.addWidget(transfer_mode)
-    source.toggled.connect(transfer_mode.setVisible)
-    transfer_separator('packingTransferSeparatorBottom')
+    transfer_layout.addWidget(transfer_mode)
+    transfer_mode.setVisible(source.isChecked())
+    transfer_details.setVisible(source.isChecked())
+    mode_reveal = PaletteDisclosure(transfer_mode, window)
+    transfer_reveal = PaletteDisclosure(transfer_details, window)
+    source.toggled.connect(mode_reveal.set_open)
+    source.toggled.connect(transfer_reveal.set_open)
+    transfer_mode.setAccessibleName('Texture transfer mode')
 
     for key,widget in controls.items():
         signal=widget.toggled if isinstance(widget,QtWidgets.QCheckBox) else (
@@ -197,7 +228,7 @@ def build_packing_controls(window, layout, button):
                 controls['normalize'].isChecked(), controls['rotate'].isChecked(),
                 'contours', True,
                 seconds=seconds.value(), precision=automatic_precision(resolution.value()), interactive=True,
-                keep_stacks=controls['keep_stacks'].isChecked(),gpu=True,cpu_assist=controls['cpu_assist'].isChecked(),
+                keep_stacks=controls['keep_stacks'].isChecked(),gpu=True,cpu_assist=True,
                 target_size=AREA_CHOICES[area.currentIndex()][2],
                 shape_proxies=False,target_origin=target_tile(),iteration_limit=iterations.value(),
                 spread_small=controls['spread_small'].isChecked(),
@@ -234,8 +265,10 @@ def build_packing_controls(window, layout, button):
                 status.setText(status.text()+' · '+result['engine'])
         status.show()
         return result
-    actions=QtWidgets.QHBoxLayout();actions.setSpacing(CONTROL_SPACING);layout.addLayout(actions)
-    controls['button'] = button('Pack UVs', lambda: perform(), actions)
+    controls['button'] = button('Pack UVs', lambda: perform(), commands_layout)
+    controls['button'].setProperty('palettePrimary', True)
+    actions=QtWidgets.QHBoxLayout();actions.setSpacing(CONTROL_SPACING);commands_layout.addLayout(actions)
+    QtWidgets.QWidget.setTabOrder(iterations, flags.itemAt(0).widget())
     controls['button'].setToolTip('Pack selected whole shells into the target tile, respecting visible fixed shells on selected meshes and UV Area. Unselected shells stay fixed. Selecting an object includes all its visible shells.\nRunning again with the same shells and settings continues from the best result. UV, geometry, visibility or material changes reset preparation.')
     def tile_text():
         u,v=target_tile()
@@ -251,23 +284,31 @@ def build_packing_controls(window, layout, button):
     controls['tile_button']=button('Choose UV Tile',choose_target,actions)
     controls['tile_button'].setText(tile_text())
     controls['tile_button'].setToolTip('Choose the packing target: point at a whole tile in the UV Editor and left-click. Esc or right-click cancels. Shell selection is preserved.')
+    controls['other_button'] = button('Pack to Other', lambda: perform(to_other=True), actions)
     actions.setStretch(0,1);actions.setStretch(1,1)
-    other_actions = QtWidgets.QHBoxLayout()
-    layout.addLayout(other_actions)
-    controls['other_button'] = button('Pack to Other', lambda: perform(to_other=True), other_actions)
     controls['other_button'].setToolTip('Pack selected shells around visible shells already in the target tile.')
     conversion = QtWidgets.QHBoxLayout()
     conversion.setSpacing(CONTROL_SPACING)
-    layout.addLayout(conversion)
+    commands_layout.addLayout(conversion)
     controls['square_button'] = button('To Square', lambda:uv.rectangle_to_square(preserve_source=False), conversion)
     controls['square_button'].setToolTip('Stretch selected shells from the lower half to the full square: V ×2 about V=0; U is unchanged. Selecting any part includes the whole shell. One Undo restores the layout.')
     controls['rectangle_button'] = button('To Rectangle', lambda:uv.square_to_rectangle(preserve_source=False), conversion)
     controls['rectangle_button'].setToolTip('Compress selected shells into the lower half: V ×0.5 about V=0; U is unchanged. Selecting any part includes the whole shell. One Undo restores the layout.')
-    conversion.setStretch(0,1);conversion.setStretch(1,1)
+    conversion.setStretch(0, 1)
+    conversion.setStretch(1, 1)
+    for control in (controls['square_button'], controls['rectangle_button']):
+        control.setIconSize(QtCore.QSize(14, 14))
     from uv_straight_groups_ui import build as build_groups, keep_texel_enabled
-    build_groups(window,layout)
+    build_groups(window, commands_layout)
+    # A button's own style sheet resets its height, so the style carries it (as in Unwrap).
+    for control in (controls['button'], controls['tile_button'], controls['other_button'],
+                    controls['square_button'], controls['rectangle_button'], *window.uv_group_buttons.values()):
+        height = 28 if control is controls['button'] else 26
+        control.setStyleSheet(control.styleSheet() + 'QPushButton {{ padding: 0 4px; min-height: {0}px; max-height: {0}px; }}'
+                              .format(height - 2))
+        control.setFixedHeight(height)
     from uv_straight_transfer_direct_ui import DirectTransferControls
-    window.texture_transfer=DirectTransferControls(window,layout,resolution,source,controls['spacing'],
+    window.texture_transfer=DirectTransferControls(window,details_layout,resolution,source,controls['spacing'],
                                                     transfer_mode.currentData())
     def change_transfer_mode():
         mode=transfer_mode.currentData()
@@ -277,7 +318,13 @@ def build_packing_controls(window, layout, button):
         if hasattr(window,'adjust_popup_size'):
             QtCore.QTimer.singleShot(0,window.adjust_popup_size)
     transfer_mode.currentIndexChanged.connect(change_transfer_mode)
-    layout.addWidget(status)
+    commands_layout.addWidget(status)
+    for control in (*commands.findChildren(QtWidgets.QPushButton),
+                    *transfer_details.findChildren(QtWidgets.QPushButton)):
+        style_palette_action(control)
+    for control in (controls['button'], controls['tile_button'], controls['other_button'],
+                    controls['square_button'], controls['rectangle_button']):
+        control.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
     # Sharing persisted settings also keeps a dock and a popup in agreement.
     def refresh():
         for key, widget in controls.items():
@@ -286,7 +333,7 @@ def build_packing_controls(window, layout, button):
             blocker = QtCore.QSignalBlocker(widget)
             if key == 'area':
                 widget.setCurrentIndex(max(0,widget.findData(saved_area())))
-            elif key in ('normalize', 'rotate', 'keep_stacks','cpu_assist','spread_small','transfer'):
+            elif key in ('normalize', 'rotate', 'keep_stacks','spread_small','transfer'):
                 widget.setChecked(bool(saved(key.title(), key != 'spread_small')))
             else:
                 widget.setValue(saved('SearchSeconds' if key == 'seconds' else key.title(),
@@ -295,6 +342,8 @@ def build_packing_controls(window, layout, button):
         controls['tile_button'].setText(tile_text())
         with signals_blocked(transfer_mode):
             restore_transfer_mode()
+        mode_reveal.set_open(source.isChecked())
+        transfer_reveal.set_open(source.isChecked())
         window.texture_transfer.set_mode(transfer_mode.currentData())
         window.texture_transfer.set_enabled(source.isChecked())
     window.packing_refresh = refresh

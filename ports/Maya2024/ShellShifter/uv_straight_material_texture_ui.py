@@ -8,37 +8,134 @@ from PySide2 import QtCore,QtGui,QtWidgets
 from shiboken2 import isValid
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
-from uv_straight_icons import icon, menu_image
+from uv_straight_icons import icon
 import uv_straight_material_textures as textures
 import uv_straight_texture_reload as texture_reload
-from uv_straight_texture_import_ui import ImportComboBox, TextureImportDialog, mime_paths
-CARD_BORDER = '#5b5b5b'
+from uv_straight_texture_import_ui import TextureImportDialog, mime_paths
+CARD_BORDER = '#414141'
 BUTTON_STYLE = (
-    'QPushButton { background:#515151; color:#f0f0f0; border:0; border-radius:6px;'
+    'QPushButton { background:#3c3c3c; color:#f0f0f0; border:1px solid #494949; border-radius:7px;'
     'padding:0 7px; min-height:26px; max-height:26px; }'
-    'QPushButton:hover, QPushButton:checked { background:#5c5c5c; }'
+    'QPushButton:hover { background:#494949; } QPushButton:checked { background:#354d70; }'
     'QPushButton:focus { border:1px solid #8098b4; }'
     'QPushButton:disabled { background:#444444; color:#979797; }')
 PRIMARY_STYLE = BUTTON_STYLE + (
-    'QPushButton { background:#ccdfda; color:#233633; }'
-    'QPushButton:hover { background:#d9e9e5; }'
-    'QPushButton:disabled { background:#82918c; color:#273735; }')
+    'QPushButton { background:#344d6b; color:#f2f7ff; border-color:#577aa6; }'
+    'QPushButton:hover { background:#405e82; }'
+    'QPushButton:disabled { background:#2e2e2e; color:#969696; }')
 ICON_STYLE = (
     'QToolButton { background:transparent; border:0; padding:0; }'
     'QToolButton:hover { background:#5c5c5c; border-radius:5px; }'
     'QToolButton:focus { border:1px solid #8098b4; border-radius:5px; }')
+# Materials v2 (DeepSeek/design/materials-v2.html): quiet row controls, segmented filters, task bar.
+MINI_STYLE = (
+    'QToolButton { background:transparent; border:0; border-radius:5px; padding:0; }'
+    'QToolButton:hover { background:#343434; }'
+    'QToolButton:focus { border:1px solid #8098b4; }')
+REMOVE_STYLE = MINI_STYLE + 'QToolButton:hover { background:#3d2b2b; }'
+SEG_FRAME_STYLE = ('QFrame#materialSegment { background:#1d1d1d; border:1px solid #151515;'
+                   'border-radius:7px; }')
+SEG_BUTTON_STYLE = (
+    'QToolButton { background:transparent; border:1px solid transparent; border-radius:5px; color:#a4a4a4;'
+    'padding:0 5px; min-height:20px; max-height:20px; }'
+    'QToolButton:hover { background:#2b2b2b; color:#dcdcdc; }'
+    'QToolButton:checked { background:#3b526e; color:#f1f6ff; }'
+    'QToolButton:focus { border-color:#8098b4; }')
+FLAT_STYLE = (
+    'QPushButton { background:transparent; border:0; border-radius:5px; color:#a4a4a4; padding:0 4px;'
+    'min-height:22px; max-height:22px; }'
+    'QPushButton:hover { background:#333333; color:#ececec; }'
+    'QPushButton:focus { border:1px solid #8098b4; }'
+    'QPushButton:disabled { color:#5c5c5c; }')
+CHOOSE_STYLE = (
+    'QPushButton#materialChooseTextures { background:#202020; border:1px dashed #696969; border-radius:12px;'
+    'min-height:40px; max-height:40px; }'
+    'QPushButton#materialChooseTextures:hover { background:#262626; border-color:#7d7d7d; }'
+    'QPushButton#materialChooseTextures:focus { border-color:#8098b4; }'
+    'QPushButton#materialChooseTextures[dragging="true"] { background:#2b3d55; border:1px solid #86b9ff; }')
+CONVERT_STYLE = (
+    'QPushButton { background:transparent; border:0; border-radius:6px; color:#dedede;'
+    'padding:0 24px 0 6px; min-height:28px; max-height:28px; text-align:left; }'
+    'QPushButton:hover { background:#333333; }'
+    'QPushButton:checked { background:transparent; }'
+    'QPushButton:focus { border:1px solid #8098b4; }')
 
 
-def combo_style(compact=False):
-    arrow = menu_image('material_chevron_down')
-    height = 20 if compact else 25
-    return (
-        'QComboBox { background:#434343; color:#f0f0f0; border:1px solid #5b5b5b;'
-        f'border-radius:5px; min-height:{height}px; max-height:{height}px; padding:0 16px 0 5px; font-size:'
-        + ('11px' if compact else '12px') + '; }'
-        'QComboBox::drop-down { border:0; width:16px; }'
-        f'QComboBox::down-arrow {{ image:url("{arrow}"); width:13px; height:13px; }}'
-    )
+class FitToolButton(QtWidgets.QToolButton):
+    """Shows its full label when there is room and a short one in a narrow dock."""
+    short = ''
+
+    def __init__(self):
+        super().__init__()
+        # Tool buttons are fixed-width by default; this one may shrink to its short label.
+        self.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+
+    def set_labels(self, full, short):
+        self.full, self.short = full, short
+        self.setText(short)
+        self.short_width = super().sizeHint().width()
+        self.setText(full)
+        self.full_width = super().sizeHint().width()
+        self.updateGeometry()
+        self.fit()
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self.short:
+            hint.setWidth(self.full_width)
+        return hint
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        if self.short:
+            hint.setWidth(self.short_width)
+        return hint
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit()
+
+    def fit(self):
+        if self.short:
+            text = self.full if self.width() >= self.full_width else self.short
+            if text != self.text():
+                self.setText(text)
+
+
+def segment(parent_layout, labels, button_class=QtWidgets.QToolButton):
+    """Dark well with exclusive pill buttons, as List/Spheres and the map filter in v2."""
+    frame = QtWidgets.QFrame()
+    frame.setObjectName('materialSegment')
+    frame.setStyleSheet(SEG_FRAME_STYLE)
+    row = QtWidgets.QHBoxLayout(frame)
+    row.setContentsMargins(2, 2, 2, 2)
+    row.setSpacing(2)
+    group = QtWidgets.QButtonGroup(frame)
+    group.setExclusive(True)
+    buttons = []
+    for label in labels:
+        button = button_class()
+        button.setText(label)
+        button.setCheckable(True)
+        button.setStyleSheet(SEG_BUTTON_STYLE)
+        button.setCursor(QtCore.Qt.PointingHandCursor)
+        group.addButton(button)
+        row.addWidget(button)
+        buttons.append(button)
+    parent_layout.addWidget(frame)
+    return frame, buttons
+
+
+def plus_icon():
+    pixmap = QtGui.QPixmap(24, 24)
+    pixmap.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    painter.setPen(QtGui.QPen(QtGui.QColor('#cfcfcf'), 2.2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+    painter.drawLine(12, 4, 12, 20)
+    painter.drawLine(4, 12, 20, 12)
+    painter.end()
+    return QtGui.QIcon(pixmap)
 
 
 def texture_dialog_directory(texture_path=''):
@@ -93,8 +190,22 @@ class ThumbnailTask(QtCore.QRunnable):
             except RuntimeError:pass
 
 
+CONVERT_EXTENSIONS = {'.tif', '.tiff', '.tga', '.png'}
+
+
+def conversion_paths(mime):
+    """Dropped files and the top level of dropped folders that the converter reads."""
+    found = []
+    for path in map(Path, mime_paths(mime)):
+        for item in (sorted(path.iterdir()) if path.is_dir() else (path,)):
+            if item.is_file() and item.suffix.lower() in CONVERT_EXTENSIONS:
+                found.append(str(item))
+    return tuple(found)
+
+
 class ConversionSignals(QtCore.QObject):
     finished = QtCore.Signal(int, object)
+    progress = QtCore.Signal(int, int)
 
 
 class ConversionTask(QtCore.QRunnable):
@@ -107,7 +218,7 @@ class ConversionTask(QtCore.QRunnable):
     def run(self):
         try:
             from uv_straight_texture_convert import convert_batch
-            count, errors = convert_batch(self.paths, *self.settings)
+            count, errors = convert_batch(self.paths, *self.settings, progress=self.signals.progress.emit)
         except ImportError as error:
             count, errors = 0, [str(error)]
         self.signals.finished.emit(count, errors)
@@ -128,25 +239,25 @@ class TexturesToggle(QtWidgets.QToolButton):
         option.icon = QtGui.QIcon()
         painter = QtWidgets.QStylePainter(self)
         painter.drawComplexControl(QtWidgets.QStyle.CC_ToolButton, option)
-        self.icon().paint(painter, QtCore.QRect(4, (self.height()-13)//2, 13, 13))
+        self.icon().paint(painter, QtCore.QRect(1, (self.height()-12)//2, 12, 12))
         title, separator, count = self.text().partition(' · ')
         painter.setPen(QtGui.QColor('#f0f0f0' if self.isEnabled() else '#979797'))
-        text_rect = self.rect().adjusted(22, 0, 0, 0)
+        text_rect = self.rect().adjusted(16, 0, 0, 0)
         painter.drawText(text_rect, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, title)
         if separator:
             text_rect.setLeft(text_rect.left() + painter.fontMetrics().horizontalAdvance(title) + 4)
-            font = painter.font()
-            font.setPixelSize(11)
-            painter.setFont(font)
             painter.setPen(QtGui.QColor('#bdbdbd'))
             painter.drawText(text_rect, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, '· ' + count)
 
 
 class TextureCard(QtWidgets.QWidget):
-    def __init__(self,panel,row):
+    ROW_HEIGHT = 26
+
+    def __init__(self,panel,row,first=False):
         super().__init__(panel);self.panel=panel;self.row=row;self.hovered=False;self.dragged=False
+        self.first = first
         self.preview_key = None
-        self.setFixedHeight(27 if row['connected'] else 26);self.setMinimumWidth(0)
+        self.setFixedHeight(self.ROW_HEIGHT);self.setMinimumWidth(0)
         self.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Fixed)
         self.setAcceptDrops(True);self.setMouseTracking(True);self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.setCursor(QtCore.Qt.PointingHandCursor);self.setAccessibleName(row['label'])
@@ -163,49 +274,31 @@ class TextureCard(QtWidgets.QWidget):
             self.eye_button = QtWidgets.QToolButton(self)
             self.eye_button.setObjectName('textureVisibility')
             self.eye_button.setIcon(icon('material_eye_off' if row['muted'] else 'material_eye'))
-            self.eye_button.setIconSize(QtCore.QSize(14,14))
+            self.eye_button.setIconSize(QtCore.QSize(13,13))
             action = 'Show ' if row['muted'] else 'Hide '
             self.eye_button.setAccessibleName(action+row['label'])
             self.eye_button.setToolTip(action+row['label']+' on the material')
             self.eye_button.setCursor(QtCore.Qt.PointingHandCursor)
-            self.eye_button.setStyleSheet(ICON_STYLE)
+            self.eye_button.setStyleSheet(MINI_STYLE)
             self.eye_button.clicked.connect(
                 lambda: self.panel.mutate(lambda material: textures.set_slot_visible(material, row['key'], row['muted']))
             )
             self.remove_button=QtWidgets.QToolButton(self)
             self.remove_button.setObjectName('removeTextureSlot')
             self.remove_button.setIcon(icon('material_close'))
-            self.remove_button.setIconSize(QtCore.QSize(13,13))
+            self.remove_button.setIconSize(QtCore.QSize(11,11))
             self.remove_button.setAccessibleName('Remove '+row['label'])
             self.remove_button.setToolTip('Disconnect '+row['label']+' from this slot. One Undo restores the map.')
-            self.remove_button.setStyleSheet(ICON_STYLE)
+            self.remove_button.setStyleSheet(REMOVE_STYLE)
             self.remove_button.clicked.connect(lambda:self.panel.mutate(lambda material:textures.detach(material,row['key'])))
-        self.channel_combo=None
-        if row['file']:
-            self.channel_combo=ImportComboBox()
-            self.channel_combo.setParent(self)
-            self.channel_combo.setObjectName('textureSourceChannel')
-            for value,label in textures.CHANNELS:
-                self.channel_combo.addItem(label,value)
-            self.channel_combo.setCurrentIndex(self.channel_combo.findData(row['channel']))
-            self.channel_combo.setToolTip('RGB uses the full normal map. A single channel is interpreted as bump height.'
-                                         if row['key']=='normal' else 'Choose the source channel of this file.')
-            self.channel_combo.setAccessibleName(row['label']+' source channel')
-            self.channel_combo.setStyleSheet(combo_style(compact=True))
-            self.channel_combo.activated.connect(self.change_channel)
-
-    def change_channel(self,index):
-        channel=self.channel_combo.itemData(index);key=self.row['key']
-        self.panel.mutate(lambda material:textures.set_source_channel(material,key,channel))
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
-        if self.eye_button is not None:
-            self.eye_button.setGeometry(3,(self.height()-24)//2,22,24)
-        if self.channel_combo is not None:
-            self.channel_combo.setGeometry(self.width()-94,(self.height()-22)//2,65,22)
+        top = (self.height()-20)//2
         if self.remove_button is not None:
-            self.remove_button.setGeometry(self.width()-25,(self.height()-24)//2,22,24)
+            self.remove_button.setGeometry(self.width()-22,top,20,20)
+        if self.eye_button is not None:
+            self.eye_button.setGeometry(self.width()-44,top,20,20)
 
     def set_preview(self,image):
         if self.preview_key == image.cacheKey():
@@ -226,31 +319,51 @@ class TextureCard(QtWidgets.QWidget):
         rect=QtCore.QRectF(self.rect())
         connected = self.row['connected']
         muted = self.row['muted']
-        color=QtGui.QColor('#434343' if connected else '#292929')
-        if self.hovered:color=QtGui.QColor('#5c5c5c')
-        border=QtGui.QColor(CARD_BORDER)
-        if self.dragged or self.row.get('previewing'):
-            painter.setPen(QtGui.QPen(border.lighter(125),1.5))
-        else:
-            painter.setPen(QtCore.Qt.NoPen if connected else QtGui.QPen(border,1.))
-        painter.setBrush(color);painter.drawRoundedRect(rect.adjusted(.5,.5,-.5,-.5) if not connected else rect,5,5)
+        if not self.first:
+            painter.fillRect(QtCore.QRectF(0, 0, rect.width(), 1), QtGui.QColor('#2f2f2f'))
+        if self.hovered or self.dragged or self.row.get('previewing'):
+            painter.setPen(QtGui.QPen(QtGui.QColor('#6da9fa'), 1.) if self.dragged else QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor('#2c2c2c'))
+            painter.drawRoundedRect(rect.adjusted(.5, 1.5, -.5, -.5), 5, 5)
+        swatch_rect = QtCore.QRectF(4, (self.height()-14)/2, 14, 14)
         if connected:
             swatch = self.row.get('color') or ('#a5a69a' if self.row['key']=='base_color' else '#8172c6')
-            painter.setOpacity(.5 if muted else 1.)
-            painter.setPen(QtCore.Qt.NoPen)
+            painter.setOpacity(.38 if muted else 1.)
+            painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 102), 1.))
             painter.setBrush(QtGui.QColor(swatch))
-            painter.drawRoundedRect(QtCore.QRectF(29, (self.height()-14)//2+1, 14, 14), 3, 3)
+            painter.drawRoundedRect(swatch_rect, 4, 4)
             painter.setOpacity(1.)
-            first_control = self.channel_combo if self.channel_combo is not None else self.remove_button
-            text_rect = QtCore.QRectF(47,0,max(0,first_control.x()-51),self.height())
+            first_control = next(control for control in (self.eye_button, self.remove_button)
+                                 if control is not None)
+            right = first_control.x()-6
         else:
-            painter.setPen(QtGui.QPen(border,1.))
+            painter.setPen(QtGui.QPen(QtGui.QColor('#4a4a4a'), 1.))
             painter.setBrush(QtCore.Qt.NoBrush)
-            painter.drawRoundedRect(QtCore.QRectF(self.width()-23,6,14,14),4,4)
-            text_rect = rect.adjusted(8,0,-27,0)
-        painter.setPen(QtGui.QColor('#bdbdbd' if muted else '#f0f0f0'))
-        text=QtGui.QFontMetrics(self.font()).elidedText(self.row['label'],QtCore.Qt.ElideRight,max(0,int(text_rect.width())))
-        painter.drawText(text_rect,QtCore.Qt.AlignVCenter|QtCore.Qt.AlignLeft,text)
+            painter.drawRoundedRect(swatch_rect.adjusted(.5, .5, -.5, -.5), 4, 4)
+            # "+" marks an empty slot that a click or a drop fills.
+            painter.setPen(QtGui.QPen(QtGui.QColor('#9a9a9a'), 1.4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            cx, cy = self.width()-12, self.height()/2
+            painter.drawLine(QtCore.QPointF(cx-4, cy), QtCore.QPointF(cx+4, cy))
+            painter.drawLine(QtCore.QPointF(cx, cy-4), QtCore.QPointF(cx, cy+4))
+            right = self.width()-24
+        left = 26
+        font = QtGui.QFont(self.font())
+        font.setBold(connected)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        label = metrics.elidedText(self.row['label'], QtCore.Qt.ElideRight, max(0, right-left))
+        painter.setPen(QtGui.QColor(('#8a8a8a' if muted else '#e3e3e3') if connected else '#858585'))
+        painter.drawText(QtCore.QRectF(left, 0, max(0, right-left), self.height()),
+                         QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, label)
+        detail = (Path(self.row['path']).name if self.row['path'] else ', '.join(self.row['files'])) if connected else 'Not connected'
+        detail_left = left + metrics.horizontalAdvance(label) + 6
+        if detail and right-detail_left > 12:
+            painter.setFont(self.font())
+            painter.setPen(QtGui.QColor('#6c6c6c' if muted or not connected else '#8f8f8f'))
+            text = painter.fontMetrics().elidedText(detail, QtCore.Qt.ElideMiddle, int(right-detail_left))
+            painter.drawText(QtCore.QRectF(detail_left, 0, right-detail_left, self.height()),
+                             QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
+        painter.end()
 
     def enterEvent(self,event):self.hovered=True;self.update();super().enterEvent(event)
     def leaveEvent(self,event):self.hovered=False;self.update();super().leaveEvent(event)
@@ -280,113 +393,172 @@ class TextureCard(QtWidgets.QWidget):
         self.panel.open_slot_menu(event.globalPos(), self.row['key'])
 
 
-class TexturePanel(QtWidgets.QWidget):
+class TexturePanel(QtWidgets.QFrame):
+    MAX_ROWS = 7
+
     def __init__(self,controller,layout,tray_layout=None):
         super().__init__();self.controller=controller;self.material_uuid=None;self.cards={};self.signature=None
         if not cmds.optionVar(exists='ssMaterialTextureLayout') or cmds.optionVar(query='ssMaterialTextureLayout')!='connected':
             cmds.optionVar(stringValue=('ssMaterialTextureLayout','connected'))
             cmds.optionVar(intValue=('ssMaterialTexturesCollapsed',0))
-        self.collapsed=bool(cmds.optionVar(query='ssMaterialTexturesCollapsed')) if cmds.optionVar(exists='ssMaterialTexturesCollapsed') else False
+        self.collapsed=False  # v2: the sheet always shows the maps of the selected material
         self.show_all=bool(cmds.optionVar(query='ssMaterialTextureShowAll')) if cmds.optionVar(exists='ssMaterialTextureShowAll') else False
         self.import_open=False
         self.dirty=True;self.callbacks=[];self.revision=0;self.pending={};self.cache=OrderedDict()
         self.pool=QtCore.QThreadPool(self);self.pool.setMaxThreadCount(2)
+        from uv_straight_preview import DisplayButtonFeedback, PaletteDisclosure
         self.setObjectName('materialTexturePanel')
+        self.setProperty('displayCard', True)
         self.setAcceptDrops(True)
-        body=QtWidgets.QVBoxLayout(self);body.setContentsMargins(0,1,0,0);body.setSpacing(5)
-        header=QtWidgets.QHBoxLayout();header.setContentsMargins(0,0,0,0);header.setSpacing(5)
-        self.toggle=TexturesToggle()
-        self.toggle.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Fixed)
-        self.toggle.setMinimumWidth(0);self.toggle.setFixedHeight(28);self.toggle.clicked.connect(self.toggle_collapsed)
-        self.toggle.setStyleSheet(ICON_STYLE)
-        self.import_button=QtWidgets.QPushButton('Assign…');self.import_button.setFixedSize(57,26)
-        self.import_button.setToolTip('Assign multiple textures by set name and map type. Drop files or a folder onto Assign or Materials. Only files directly inside a folder are read.')
-        self.import_button.setStyleSheet(PRIMARY_STYLE)
-        self.import_button.clicked.connect(self.choose_import)
-        self.import_button.setAcceptDrops(True)
-        self.import_button.installEventFilter(self)
-        self.clear_button=QtWidgets.QPushButton('Clear');self.clear_button.setFixedSize(41,26)
-        self.clear_button.setStyleSheet(BUTTON_STYLE)
-        self.clear_button.setToolTip('Disconnect all textures from the selected material. One Undo restores them.')
-        self.clear_button.clicked.connect(lambda:self.mutate(textures.clear_textures))
-        header.addWidget(self.toggle,1);header.addWidget(self.import_button);header.addWidget(self.clear_button);body.addLayout(header)
-        self.content=QtWidgets.QWidget();content_body=QtWidgets.QVBoxLayout(self.content);content_body.setContentsMargins(0,0,0,0);content_body.setSpacing(3)
-        self.grid=QtWidgets.QGridLayout();self.grid.setHorizontalSpacing(5);self.grid.setVerticalSpacing(3);self.grid.setColumnStretch(0,1);self.grid.setColumnStretch(1,1);content_body.addLayout(self.grid)
-        self.empty=QtWidgets.QLabel('No connected maps');self.empty.setAlignment(QtCore.Qt.AlignCenter)
-        self.empty.setStyleSheet('color:#aaaaaa;padding:6px 0;');self.empty.hide();content_body.addWidget(self.empty)
-        self.all_button=QtWidgets.QToolButton();self.all_button.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-        self.all_button.setSizePolicy(QtWidgets.QSizePolicy.Preferred,QtWidgets.QSizePolicy.Fixed)
-        self.all_button.setFixedHeight(26);self.all_button.setMinimumWidth(0)
-        self.all_button.setIconSize(QtCore.QSize(13,13))
-        self.all_button.setStyleSheet(ICON_STYLE + 'QToolButton {color:#bdbdbd;font-size:11px;padding:0 7px;}')
-        self.all_button.clicked.connect(self.toggle_all_maps)
-        body.addWidget(self.content)
+        body=QtWidgets.QVBoxLayout(self);body.setContentsMargins(8,7,8,7);body.setSpacing(5)
+        # Maps: the only scrolling area of the sheet.
+        self.content=QtWidgets.QWidget();self.content.setObjectName('materialMaps')
+        self.content.setStyleSheet('QWidget#materialMaps {background:transparent;}')
+        content_body=QtWidgets.QVBoxLayout(self.content);content_body.setContentsMargins(0,0,0,0);content_body.setSpacing(0)
+        self.grid=QtWidgets.QGridLayout();self.grid.setSpacing(0);content_body.addLayout(self.grid)
+        content_body.addStretch(1)
+        self.maps=QtWidgets.QScrollArea();self.maps.setObjectName('materialMapsScroll')
+        self.maps.setWidget(self.content);self.maps.setWidgetResizable(True)
+        self.maps.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.maps.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.maps.setStyleSheet(
+            'QScrollArea#materialMapsScroll {background:transparent;border:0;}'
+            'QScrollBar:vertical {background:transparent;width:4px;margin:0;}'
+            'QScrollBar::handle:vertical {background:#3c3c3c;border-radius:2px;min-height:18px;}'
+            'QScrollBar::handle:vertical:hover {background:#575757;}'
+            'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0;}'
+            'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {background:transparent;}')
+        self.maps.viewport().setAutoFillBackground(False)
+        self.maps.hide()
+        body.addWidget(self.maps)
+        from uv_straight_language import MessageLabel
+        self.empty=MessageLabel();self.empty.setAlignment(QtCore.Qt.AlignCenter);self.empty.setWordWrap(True)
+        self.empty.setStyleSheet('color:#a4a4a4;padding:8px 10px;');self.empty.hide();body.addWidget(self.empty)
         self.entry=TypeNameEdit();self.entry.setPlaceholderText('Slot name');self.entry.setMaxLength(40);self.entry.setMinimumWidth(0)
         self.entry.setAccessibleName('Texture slot name')
         self.entry.returnPressed.connect(self.add_type)
         self.entry.cancelled.connect(self.cancel_add_type)
         self.entry.hide()
-        content_body.addWidget(self.entry)
-        content_body.addWidget(self.all_button, 0, QtCore.Qt.AlignHCenter)
-        self.status=QtWidgets.QLabel();self.status.setWordWrap(True);self.status.hide();body.addWidget(self.status)
+        body.addWidget(self.entry)
+        rule=QtWidgets.QFrame();rule.setFixedHeight(1);rule.setStyleSheet('background:#2f2f2f;border:0;')
+        body.addWidget(rule)
+        header=QtWidgets.QHBoxLayout();header.setContentsMargins(0,0,0,0);header.setSpacing(3)
+        _, (self.connected_button, self.all_button) = segment(header, ('Connected', 'All'), FitToolButton)
+        self.connected_button.setToolTip('Show maps connected to the selected material')
+        self.all_button.setToolTip('Show every texture slot of the material')
+        self.connected_button.clicked.connect(lambda: self.toggle_all_maps(False))
+        self.all_button.clicked.connect(lambda: self.toggle_all_maps(True))
+        header.addStretch(1)
+        self.clear_button=QtWidgets.QPushButton('Clear')
+        self.clear_button.setStyleSheet(FLAT_STYLE)
+        self.clear_button.setToolTip('Disconnect all textures from the selected material. One Undo restores them.')
+        self.clear_button.clicked.connect(lambda:self.mutate(textures.clear_textures))
+        body.addLayout(header)
         if not cmds.about(batch=True):
             texture_reload.start().changed.connect(self.texture_files_changed)
-        layout.addWidget(self);self.hide()
-        self.add_texture_tools(layout, tray_layout if tray_layout is not None else layout)
+        layout.addWidget(self)
+        self.hide()
+
+        self.import_review = None
+        # Tasks: always in place under the sheet.
+        actions=QtWidgets.QHBoxLayout();actions.setContentsMargins(0,0,0,0);actions.setSpacing(6)
+        self.import_button = QtWidgets.QPushButton()
+        self.import_button.setObjectName('materialChooseTextures')
+        self.import_button.setAccessibleName('Choose textures… or drop files here')
+        caption = QtWidgets.QHBoxLayout(self.import_button)
+        caption.setContentsMargins(8, 0, 8, 0)
+        caption.setSpacing(6)
+        caption.addStretch(1)
+        plus = QtWidgets.QLabel();plus.setPixmap(plus_icon().pixmap(11, 11))
+        title = QtWidgets.QLabel('Choose textures…');title.setStyleSheet('color:#dedede;font-weight:600;')
+        hint = QtWidgets.QLabel('or drop files here');hint.setStyleSheet('color:#8f8f8f;')
+        for part in (plus, title, hint):
+            part.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+            caption.addWidget(part, 0, QtCore.Qt.AlignVCenter)
+        caption.addStretch(1)
+        import_hint = ('Match texture files to materials by name, then review assignments and replacements.\n'
+                       'Drop files here or anywhere on the Materials panel.')
+        self.import_button.setToolTip(import_hint)
+        self.import_button.setStyleSheet(CHOOSE_STYLE)
+        self.import_button.setMinimumWidth(0)
+        self.import_button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.import_button.clicked.connect(self.choose_import)
+        self.import_button.setAcceptDrops(True)
+        self.import_button.installEventFilter(self)
+        # The choose button is the visible drop target; it lights up during a drag.
+        self.drop_zone = self.import_button
+        actions.addWidget(self.import_button,1)
+        layout.addLayout(actions)
+        from uv_straight_language import MessageLabel
+        self.status=MessageLabel();self.status.setWordWrap(True);self.status.hide()
+        self.status.setStyleSheet('color:#a4a4a4;')
+        self.add_texture_tools(layout, header, actions)
+        layout.addWidget(self.status)
+        for button in (self.import_button, self.clear_button, self.connected_button, self.all_button):
+            DisplayButtonFeedback(button)
         self.update_header()
 
-    def add_texture_tools(self, layout, tray_layout):
+    def add_texture_tools(self, layout, header, actions):
+        from uv_straight_preview import DisplayButtonFeedback, DisplayComboBox, PaletteDisclosure, palette_card
         self.tool_mode = ''
-        buttons = QtWidgets.QHBoxLayout()
-        buttons.setSpacing(5)
-        self.convert_button = QtWidgets.QPushButton('Convert')
-        self.view_button = QtWidgets.QPushButton('View')
-        self.view_button.setIcon(icon('material_eye'))
+        convert_card, convert_layout = palette_card(self.controller.view, 'materialConversionCard')
+        convert_layout.setContentsMargins(5, 4, 5, 4)
+        self.convert_button = QtWidgets.QPushButton('Convert textures')
         self.convert_button.setIcon(icon('material_convert'))
-        for mode, button in (('convert',self.convert_button), ('view',self.view_button)):
-            button.setCheckable(True)
-            button.setFixedHeight(26)
-            button.setIconSize(QtCore.QSize(14,14))
-            button.setStyleSheet(BUTTON_STYLE)
-            button.clicked.connect(lambda checked=False, mode=mode: self.toggle_tools(mode))
-            buttons.addWidget(button,1)
+        self.convert_button.setCheckable(True)
+        self.convert_button.setIconSize(QtCore.QSize(13,13))
+        self.convert_button.setStyleSheet(CONVERT_STYLE)
+        chevron_row = QtWidgets.QHBoxLayout(self.convert_button)
+        chevron_row.setContentsMargins(0, 0, 8, 0)
+        chevron_row.addStretch(1)
+        self.convert_chevron = QtWidgets.QLabel()
+        self.convert_chevron.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.convert_chevron.setPixmap(icon('material_chevron').pixmap(11, 11))
+        chevron_row.addWidget(self.convert_chevron)
+        self.convert_button.clicked.connect(lambda checked=False: self.toggle_tools('convert'))
+        DisplayButtonFeedback(self.convert_button)
         self.convert_button.setToolTip('Choose image files, conversion settings, and an output folder.')
-        self.view_button.setToolTip('Show or hide each map type across all texture sets.')
-        layout.addLayout(buttons)
-        self.view_widget = QtWidgets.QFrame()
-        self.view_widget.setStyleSheet('QFrame#textureVisibilityPanel {background:#363636;border:1px solid #5b5b5b;border-radius:12px;}')
-        self.view_widget.setObjectName('textureVisibilityPanel')
-        self.view_layout = QtWidgets.QVBoxLayout(self.view_widget)
-        self.view_layout.setContentsMargins(8,7,8,8)
-        self.view_layout.setSpacing(3)
-        self.add_tool_heading(self.view_layout,'Map visibility','view','All texture sets')
-        self.view_signature = None
-        self.view_widget.hide()
-        tray_layout.addWidget(self.view_widget)
+        # One eye for the selected material: hides every assigned map, or shows them all again.
+        self.view_button = QtWidgets.QToolButton()
+        self.view_button.setObjectName('textureVisibilityAll')
+        self.view_button.setIcon(icon('material_eye'))
+        self.view_button.setIconSize(QtCore.QSize(13,13))
+        self.view_button.setFixedSize(22,22)
+        self.view_button.setStyleSheet(MINI_STYLE)
+        self.view_button.clicked.connect(self.toggle_all_visibility)
+        DisplayButtonFeedback(self.view_button)
+        header.addWidget(self.view_button)
+        header.addWidget(self.clear_button)
+        convert_layout.addWidget(self.convert_button)
+        layout.addWidget(convert_card)
         self.conversion_widget = QtWidgets.QFrame()
         self.conversion_widget.setObjectName('textureConversionPanel')
-        self.conversion_widget.setStyleSheet('QFrame#textureConversionPanel {background:#363636;border:1px solid #5b5b5b;border-radius:12px;}')
+        self.conversion_widget.setStyleSheet(
+            'QFrame#textureConversionPanel {background:#2c2c2c;border:1px solid #4a4a4a;border-radius:11px;}'
+            'QFrame#textureConversionPanel[dragging="true"] {background:#2b3d55;border:1px solid #86b9ff;}')
+        self.conversion_widget.setAcceptDrops(True)
+        self.conversion_widget.installEventFilter(self)
         self.conversion_widget.hide()
-        tray_layout.addWidget(self.conversion_widget)
+        convert_layout.addWidget(self.conversion_widget)
+        self.conversion_reveal = PaletteDisclosure(self.conversion_widget, self.controller.window)
         content = QtWidgets.QVBoxLayout(self.conversion_widget)
         content.setContentsMargins(8,7,8,8)
         content.setSpacing(0)
-        self.add_tool_heading(content,'Convert textures','convert')
         content.addSpacing(4)
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(5)
         content.addLayout(row)
-        self.convert_size = QtWidgets.QComboBox()
+        self.convert_size = DisplayComboBox()
         self.convert_size.setToolTip('Output size on the longest side. A 2:1 map at 2K becomes 2048 × 1024.')
         for label, size in (('Source', 0), ('512', 512), ('1K', 1024), ('2K', 2048),
                             ('4K', 4096), ('8K', 8192)):
             self.convert_size.addItem(label, size)
         self.convert_size.setCurrentIndex(self.convert_size.findData(2048))
-        self.convert_format = QtWidgets.QComboBox()
+        self.convert_format = DisplayComboBox()
         self.convert_format.setToolTip('Output file format')
         for fmt in ('TGA', 'TIFF', 'PNG'):
             self.convert_format.addItem(fmt, 'tif' if fmt == 'TIFF' else fmt.lower())
-        self.convert_depth = QtWidgets.QComboBox()
+        self.convert_depth = DisplayComboBox()
         self.convert_depth.setToolTip('Bits per channel. TGA supports 8 bit.')
         for depth in (8, 16):
             self.convert_depth.addItem('{} bit'.format(depth), depth)
@@ -397,145 +569,94 @@ class TexturePanel(QtWidgets.QWidget):
             column = QtWidgets.QVBoxLayout()
             column.setSpacing(3)
             caption = QtWidgets.QLabel(label)
-            caption.setStyleSheet('color:#bdbdbd;font-size:11px;')
+            caption.setStyleSheet('color:#bdbdbd;')
+            caption.setBuddy(control)
+            control.setAccessibleName('Conversion ' + label.lower())
             column.addWidget(caption)
-            control.setStyleSheet(combo_style())
             control.setMinimumWidth(0)
             control.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Fixed)
             control.setFixedHeight(27)
             column.addWidget(control)
             row.addLayout(column,stretch)
+        content.addSpacing(7)
+        from uv_straight_language import MessageLabel
+        note = MessageLabel('<b style="color:#d5d5d5">Writes new files.</b> The originals stay untouched; '
+                                'you pick the destination when you save.')
+        note.setWordWrap(True)
+        note.setStyleSheet('color:#a4a4a4;')
+        content.addWidget(note)
         actions = QtWidgets.QHBoxLayout()
         actions.setSpacing(5)
         content.addSpacing(7)
-        self.convert_files_button = QtWidgets.QPushButton('Select files…')
+        self.convert_files_button = QtWidgets.QPushButton('Input files…')
+        self.convert_files_button.setAccessibleName('Choose files to convert')
         self.convert_files_button.setIcon(icon('material_folder'))
         self.convert_files_button.setIconSize(QtCore.QSize(14,14))
         self.convert_files_button.setFixedSize(98,26)
         self.convert_files_button.setStyleSheet(BUTTON_STYLE)
+        self.convert_files_button.setToolTip('Choose TIFF, TGA or PNG files, or drop them on this panel.')
         self.convert_save_button = QtWidgets.QPushButton('Save…')
         self.convert_save_button.setFixedHeight(26)
         self.convert_save_button.setStyleSheet(PRIMARY_STYLE)
-        self.convert_save_button.setToolTip('Choose the output folder and convert the selected files.')
+        self.convert_save_button.setToolTip('Choose the output folder and convert the selected files. '
+                                            'Files with the same name there are replaced.')
         self.convert_save_button.setEnabled(False)
         self.convert_files_button.clicked.connect(self.choose_conversion_files)
         self.convert_save_button.clicked.connect(self.save_conversion)
         self.conversion_files = ()
-        self.conversion_selection = QtWidgets.QLabel('No files')
-        self.conversion_selection.setStyleSheet('color:#bdbdbd;font-size:11px;')
+        self.conversion_selection = MessageLabel('No files')
+        self.conversion_selection.setStyleSheet('color:#bdbdbd;')
         self.conversion_selection.setAlignment(QtCore.Qt.AlignCenter)
+        self.conversion_selection.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.conversion_selection.setMinimumWidth(36)
         actions.addWidget(self.convert_files_button)
         actions.addWidget(self.conversion_selection,1)
         actions.addWidget(self.convert_save_button)
         content.addLayout(actions)
+        DisplayButtonFeedback(self.convert_files_button)
+        DisplayButtonFeedback(self.convert_save_button)
         self.conversion_task = None
-        self.conversion_status = QtWidgets.QLabel()
+        self.conversion_progress_row = QtWidgets.QWidget()
+        bar_layout = QtWidgets.QVBoxLayout(self.conversion_progress_row)
+        bar_layout.setContentsMargins(0, 7, 0, 0)
+        self.conversion_bar = QtWidgets.QProgressBar()
+        self.conversion_bar.setFormat('%p%')
+        self.conversion_bar.setStyleSheet(
+            'QProgressBar {background:#242424;border:0;border-radius:4px;color:#eeeeee;'
+            'text-align:center;min-height:16px;max-height:16px;}'
+            'QProgressBar::chunk {background:#42668f;border-radius:4px;}')
+        bar_layout.addWidget(self.conversion_bar)
+        self.conversion_progress_row.hide()
+        content.addWidget(self.conversion_progress_row)
+        self.conversion_status = MessageLabel()
         self.conversion_status.setContentsMargins(0,5,0,0)
         self.conversion_status.setWordWrap(True)
         self.conversion_status.hide()
         content.addWidget(self.conversion_status)
 
-    def add_tool_heading(self, layout, title, mode, context=''):
-        row = QtWidgets.QHBoxLayout()
-        caption = QtWidgets.QLabel(title)
-        font = caption.font()
-        font.setWeight(QtGui.QFont.DemiBold)
-        caption.setFont(font)
-        caption.setStyleSheet('color:#f0f0f0;')
-        row.addWidget(caption,1)
-        if context:
-            label = QtWidgets.QLabel(context)
-            label.setStyleSheet('color:#bdbdbd;font-size:11px;')
-            row.addWidget(label)
-        close = QtWidgets.QToolButton()
-        close.setIcon(icon('material_close'))
-        close.setIconSize(QtCore.QSize(13,13))
-        close.setAccessibleName('Close '+title)
-        close.setFixedSize(22,24)
-        close.setStyleSheet(ICON_STYLE)
-        close.clicked.connect(lambda:self.toggle_tools(mode))
-        row.addWidget(close)
-        layout.addLayout(row)
-
     def toggle_tools(self, mode):
         self.tool_mode = '' if self.tool_mode == mode else mode
         self.convert_button.setChecked(self.tool_mode == 'convert')
-        self.view_button.setChecked(self.tool_mode == 'view')
-        self.conversion_widget.setVisible(self.tool_mode == 'convert')
-        self.view_widget.setVisible(self.tool_mode == 'view')
-        self.invalidate()
-        if self.tool_mode == 'view':
-            self.refresh()
+        self.convert_chevron.setPixmap(icon('material_chevron_up' if self.tool_mode == 'convert'
+                                            else 'material_chevron').pixmap(11, 11))
+        self.conversion_reveal.set_open(self.tool_mode == 'convert')
         self.controller.adjust_size()
 
-    def refresh_view(self, current_rows):
-        nodes = set()
-        groups = {}
-        for record in self.controller.records:
-            try:
-                material = textures.resolve_material(record.uuid)
-                rows = current_rows if record.uuid == self.material_uuid else textures.read(material)
-            except (ValueError, RuntimeError):
-                continue
-            nodes.add(material)
-            for row in rows:
-                if not row['connected']:
-                    continue
-                key = row['label'].casefold() if row['custom'] else row['key']
-                group = groups.setdefault(key,(row['label'],[]))
-                group[1].append((record.uuid,row['key'],row['muted']))
-        primary = {'base_color':0,'normal':1,'opacity':2}
-        ordered = sorted(groups.items(),key=lambda item:(primary.get(item[0],3),item[1][0].casefold()))
-        total = len(nodes)
-        signature = (total,tuple((key,label,tuple(slots)) for key,(label,slots) in ordered))
-        if signature == self.view_signature:
-            return nodes
-        self.view_signature = signature
-        while self.view_layout.count() > 1:
-            widget = self.view_layout.takeAt(1).widget()
-            widget.hide()
-            widget.deleteLater()
-        if not ordered:
-            self.view_layout.addWidget(QtWidgets.QLabel('No assigned maps'))
-        for key,(label,slots) in ordered:
-            line = QtWidgets.QFrame()
-            line.setObjectName('mapVisibilityRow')
-            line.setStyleSheet('QFrame#mapVisibilityRow {background:#434343;border-radius:5px;}')
-            line.setFixedHeight(27)
-            row = QtWidgets.QHBoxLayout(line)
-            row.setContentsMargins(7,0,3,0)
-            row.setSpacing(6)
-            row.addWidget(QtWidgets.QLabel(label),1)
-            visible = sum(not muted for _,_,muted in slots)
-            count = len({identity for identity,_,_ in slots})
-            coverage = QtWidgets.QLabel('{}/{} sets'.format(count,total))
-            coverage.setStyleSheet('color:#bdbdbd;font-size:11px;')
-            coverage.setToolTip('{} of {} assigned maps visible'.format(visible,len(slots)))
-            row.addWidget(coverage)
-            eye = QtWidgets.QToolButton()
-            eye.setObjectName('mapTypeVisibility')
-            eye.setFixedSize(22,24)
-            eye.setIconSize(QtCore.QSize(14,14))
-            eye.setIcon(icon('material_eye' if visible else 'material_eye_off',highlight=0<visible<len(slots)))
-            eye.setStyleSheet(ICON_STYLE)
-            action = 'Hide ' if visible else 'Show '
-            eye.setAccessibleName(action+label+' in all texture sets')
-            eye.setToolTip(action+label+' in all texture sets\n'+coverage.toolTip())
-            eye.clicked.connect(lambda checked=False, slots=slots, show=not visible:
-                                self.mutate_all_visibility(slots,show))
-            row.addWidget(eye)
-            self.view_layout.addWidget(line)
-        self.controller.adjust_size()
-        return nodes
-
-    def mutate_all_visibility(self, slots, visible):
+    def toggle_all_visibility(self):
+        identity = self.material_uuid
+        rows = [row for row in getattr(self, 'rows', ()) if row['connected']]
+        if not identity or not rows:
+            return
+        # Hide all while any map is shown; once all are hidden, show them all.
+        visible = not any(not row['muted'] for row in rows)
+        slots = tuple((identity, row['key']) for row in rows)
         def apply():
             if self.controller.stopped:
                 return
             try:
                 if self.controller.scene_busy():
                     raise ValueError('Wait for the current operation to finish.')
-                textures.set_slots_visible(((identity,key) for identity,key,_ in slots), visible)
+                textures.set_slots_visible(slots, visible)
                 self.status.hide()
             except (ValueError,RuntimeError) as error:
                 self.show_error(error)
@@ -556,8 +677,12 @@ class TexturePanel(QtWidgets.QWidget):
             paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
                 self.conversion_widget, 'Convert Textures', directory, 'Textures (*.tif *.tiff *.tga *.png)')
         if paths:
+            self.set_conversion_files(paths)
+
+    def set_conversion_files(self, paths):
+        if paths:
             self.conversion_files = tuple(paths)
-            self.conversion_selection.setText('{} selected'.format(len(paths)))
+            self.conversion_selection.setText('{} files'.format(len(paths)))
             self.conversion_selection.setToolTip('\n'.join(paths))
             self.conversion_status.hide()
             self.convert_save_button.setEnabled(True)
@@ -576,14 +701,24 @@ class TexturePanel(QtWidgets.QWidget):
         self.convert_save_button.setEnabled(False)
         self.conversion_status.setToolTip('')
         self.show_conversion_status('Converting {} textures…'.format(len(paths)))
+        self.conversion_bar.setRange(0, len(paths))
+        self.conversion_bar.setValue(0)
+        self.conversion_progress_row.show()
         self.conversion_task = ConversionTask(paths, destination, self.convert_size.currentData(),
                                               self.convert_format.currentData(), self.convert_depth.currentData())
         self.conversion_task.signals.finished.connect(self.conversion_finished)
+        self.conversion_task.signals.progress.connect(self.conversion_progress)
         QtCore.QThreadPool.globalInstance().start(self.conversion_task)
+
+    @QtCore.Slot(int, int)
+    def conversion_progress(self, done, total):
+        if isValid(self.conversion_bar):
+            self.conversion_bar.setValue(done)
 
     @QtCore.Slot(int, object)
     def conversion_finished(self, count, errors):
         self.conversion_task = None
+        self.conversion_progress_row.hide()
         self.convert_files_button.setEnabled(True)
         self.convert_save_button.setEnabled(bool(self.conversion_files))
         message = 'Converted {} texture{}.'.format(count, '' if count == 1 else 's')
@@ -612,16 +747,8 @@ class TexturePanel(QtWidgets.QWidget):
         self.remove_callbacks();self.dirty=True;self.revision+=1;self.pool.clear();self.pending.clear()
     def stop(self):
         self.pause()
-    def toggle_collapsed(self):
-        if not self.material_uuid:return
-        self.collapsed=not self.collapsed
-        cmds.optionVar(intValue=('ssMaterialTexturesCollapsed',int(self.collapsed)))
-        if self.collapsed:self.pause()
-        self.refresh()
-        self.update_header()
-        self.controller.adjust_size()
-    def toggle_all_maps(self):
-        self.set_show_all(not self.show_all)
+    def toggle_all_maps(self, enabled=None):
+        self.set_show_all(not self.show_all if enabled is None else enabled)
         self.refresh();self.controller.adjust_size()
 
     def set_show_all(self, enabled):
@@ -629,55 +756,64 @@ class TexturePanel(QtWidgets.QWidget):
         cmds.optionVar(intValue=('ssMaterialTextureShowAll', int(enabled)))
 
     def update_header(self,rows=None):
-        if rows is not None:self.connected_count=sum(bool(row['connected']) for row in rows);self.slot_count=len(rows)
-        count=' · {}/{}'.format(getattr(self,'connected_count',0),getattr(self,'slot_count',len(textures.SLOTS))) if self.material_uuid else ''
-        self.toggle.setText('Textures'+count)
-        self.toggle.setIcon(icon('material_chevron_right' if self.collapsed or not self.material_uuid else 'material_chevron'))
-        self.toggle.setEnabled(bool(self.material_uuid))
-        self.clear_button.setEnabled(bool(self.material_uuid) and bool(getattr(self,'connected_count',0)))
-        self.view_button.setEnabled(bool(self.controller.records) or self.tool_mode=='view')
-        self.toggle.setToolTip('Expand or collapse maps for the selected material. The state is remembered.' if self.material_uuid else 'Select a material to show its maps.')
-        self.content.setVisible(bool(self.material_uuid) and not self.collapsed)
-        self.all_button.setText('Connected Only' if self.show_all else 'All Maps · {}'.format(getattr(self,'slot_count',len(textures.SLOTS))))
-        self.all_button.setIcon(icon('material_chevron_up' if self.show_all else 'material_chevron'))
-        self.all_button.setToolTip('Return to connected maps' if self.show_all else 'Show all texture slots')
-        self.all_button.setVisible(getattr(self,'connected_count',0)<getattr(self,'slot_count',len(textures.SLOTS)))
+        if rows is not None:self.rows=rows;self.connected_count=sum(bool(row['connected']) for row in rows);self.slot_count=len(rows)
+        connected_count=getattr(self,'connected_count',0) if self.material_uuid else 0
+        slot_count=getattr(self,'slot_count',len(textures.SLOTS))
+        self.connected_button.set_labels('Connected · {}'.format(connected_count), 'Conn. · {}'.format(connected_count))
+        self.all_button.set_labels('All · {}'.format(slot_count), 'All · {}'.format(slot_count))
+        self.connected_button.setChecked(not self.show_all)
+        self.all_button.setChecked(self.show_all)
+        for button in (self.connected_button, self.all_button):
+            button.setEnabled(bool(self.material_uuid))
+        self.clear_button.setEnabled(bool(self.material_uuid) and bool(connected_count))
+        connected=[row for row in getattr(self,'rows',()) if row['connected']] if self.material_uuid else []
+        shown=any(not row['muted'] for row in connected)
+        self.view_button.setEnabled(bool(connected))
+        self.view_button.setIcon(icon('material_eye' if shown or not connected else 'material_eye_off'))
+        action='Hide' if shown or not connected else 'Show'
+        self.view_button.setToolTip(action+' all maps of the selected material. One Undo restores them.')
+        self.view_button.setAccessibleName(action+' all maps')
     def set_material(self,record):
         identity=record.uuid if record else None
         if identity!=self.material_uuid:
-            self.pause();self.material_uuid=identity;self.signature=None;self.connected_count=0;self.entry.clear();self.entry.hide();self.status.hide()
+            self.pause();self.material_uuid=identity;self.signature=None;self.connected_count=0;self.rows=[];self.entry.clear();self.entry.hide();self.status.hide()
+        if not identity:
+            self.clear_cards()
+            self.maps.hide()
+            self.empty.setText('<b style="color:#d6d6d6">No material selected</b><br>'
+                               'Pick a material above to see its maps.')
+            self.empty.show()
         self.setVisible(bool(self.controller.records));self.update_header()
-        if identity or self.tool_mode=='view':self.refresh()
+        if identity:self.refresh()
         self.controller.adjust_size()
     def check_dirty(self):
-        if self.dirty and (self.material_uuid or self.tool_mode=='view'):self.refresh()
+        if self.dirty and self.material_uuid:self.refresh()
     def refresh(self):
         try:
             material = textures.resolve_material(self.material_uuid) if self.material_uuid else None
             rows = textures.read(material) if material else []
             nodes = {material} if material else set()
             self.update_header(rows)
-            if self.tool_mode=='view':
-                nodes.update(self.refresh_view(rows))
             signature=repr((rows,self.show_all))
             if material and not self.collapsed and signature!=self.signature:
-                self.revision+=1;self.pool.clear();self.pending.clear();self.cards.clear()
-                while self.grid.count():
-                    item=self.grid.takeAt(0);widget=item.widget()
-                    if widget is not None:widget.hide();widget.deleteLater()
+                self.clear_cards()
                 connected_rows = sorted((row for row in rows if row['connected']),
                                         key=lambda row: row['key'] != 'base_color')
-                for index, row in enumerate(connected_rows):
-                    card = TextureCard(self, row)
-                    self.cards[row['key']] = card
-                    self.grid.addWidget(card,index,0,1,2)
                 empty_rows = [row for row in rows if not row['connected']] if self.show_all else []
-                for index, row in enumerate(empty_rows):
-                    card = TextureCard(self, row)
+                for index, row in enumerate(connected_rows + empty_rows):
+                    card = TextureCard(self, row, first=not index)
                     self.cards[row['key']] = card
-                    self.grid.addWidget(card,len(connected_rows)+index//2,index%2)
-                self.empty.setText('No connected maps' if rows else 'No texture slots')
-                self.empty.setVisible(not connected_rows and (not self.show_all or not rows))
+                    self.grid.addWidget(card, index, 0)
+                count = len(self.cards)
+                # The sheet keeps its footer in view; past seven rows the map list scrolls.
+                self.maps.setFixedHeight(min(count, self.MAX_ROWS) * TextureCard.ROW_HEIGHT)
+                self.maps.setVerticalScrollBarPolicy(
+                    QtCore.Qt.ScrollBarAsNeeded if count > self.MAX_ROWS else QtCore.Qt.ScrollBarAlwaysOff)
+                self.maps.setVisible(bool(count))
+                self.empty.setText('<b style="color:#d6d6d6">No connected maps</b><br>'
+                                   'Drop textures anywhere on this panel or choose files; '
+                                   'each file is matched to a material by name.' if rows else 'No texture slots')
+                self.empty.setVisible(not count)
                 self.signature=signature
                 self.controller.adjust_size()
             if material and not self.collapsed:
@@ -693,6 +829,12 @@ class TexturePanel(QtWidgets.QWidget):
                 except RuntimeError:pass
             self.dirty=False
         except (RuntimeError,ValueError) as error:self.show_error(error);self.dirty=False
+
+    def clear_cards(self):
+        self.revision+=1;self.pool.clear();self.pending.clear();self.cards.clear()
+        while self.grid.count():
+            item=self.grid.takeAt(0);widget=item.widget()
+            if widget is not None:widget.hide();widget.deleteLater()
 
     def load_preview(self,card):
         path=textures.preview_path(card.row['path'])
@@ -733,11 +875,8 @@ class TexturePanel(QtWidgets.QWidget):
 
     @contextmanager
     def dialog_guard(self):
-        window=self.controller.window;pin=hasattr(window,'set_popup_pinned') and not window.popup_pinned
-        if pin:window.set_popup_pinned(True)
-        try:yield
-        finally:
-            if pin and isValid(window):window.set_popup_pinned(False)
+        # The modeless palette remains open while a native picker owns focus.
+        yield
     def choose_file(self,key):
         identity=self.material_uuid
         card=self.cards.get(key);path=card.row['path'] if card else ''
@@ -797,6 +936,19 @@ class TexturePanel(QtWidgets.QWidget):
         add = menu.addAction('Add slot')
         delete = menu.addAction('Delete slot')
         delete.setEnabled(key in self.cards)
+        card = self.cards.get(key)
+        channels = {}
+        if card is not None and card.row['file']:
+            menu.addSeparator()
+            submenu = menu.addMenu('Source channel')
+            submenu.setToolTipsVisible(True)
+            for value, label in textures.CHANNELS:
+                item = submenu.addAction(label)
+                item.setCheckable(True)
+                item.setChecked(value == card.row['channel'])
+                channels[item] = value
+            if key == 'normal':
+                submenu.setToolTip('RGB uses the full normal map. A single channel is interpreted as bump height.')
         with self.dialog_guard():
             action = menu.exec_(position)
         if isValid(menu):
@@ -806,13 +958,14 @@ class TexturePanel(QtWidgets.QWidget):
         if action is editor:
             self.open_material_editor(identity)
         elif action is add:
-            if self.collapsed:
-                self.toggle_collapsed()
             self.entry.show()
             self.entry.setFocus()
             self.controller.adjust_size()
         elif action is delete:
             self.mutate(lambda material: textures.delete_slot(material, key), identity)
+        elif action in channels:
+            channel = channels[action]
+            self.mutate(lambda material: textures.set_source_channel(material, key, channel), identity)
 
     def cancel_add_type(self):
         self.entry.hide()
@@ -830,6 +983,20 @@ class TexturePanel(QtWidgets.QWidget):
     def show_error(self,error):
         if isValid(self.status):self.status.setText(str(error));self.status.show();self.controller.adjust_size()
     def eventFilter(self, watched, event):
+        if watched is getattr(self, 'conversion_widget', None) and event.type() in (
+                QtCore.QEvent.DragEnter, QtCore.QEvent.DragMove, QtCore.QEvent.DragLeave, QtCore.QEvent.Drop):
+            kind = event.type()
+            paths = () if kind == QtCore.QEvent.DragLeave or self.conversion_task is not None else conversion_paths(event.mimeData())
+            self.set_conversion_highlight(bool(paths) and kind not in (QtCore.QEvent.Drop, QtCore.QEvent.DragLeave))
+            if kind == QtCore.QEvent.DragLeave:
+                return False
+            if paths:
+                if kind == QtCore.QEvent.Drop:
+                    self.set_conversion_files(paths)
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return True
         if watched is self.import_button and event.type() in (
                 QtCore.QEvent.DragEnter, QtCore.QEvent.DragMove, QtCore.QEvent.Drop):
             paths = mime_paths(event.mimeData())
@@ -842,6 +1009,23 @@ class TexturePanel(QtWidgets.QWidget):
             return True
         return super().eventFilter(watched, event)
 
+    def set_conversion_highlight(self, active):
+        widget = self.conversion_widget
+        if widget.property('dragging') == active:
+            return
+        widget.setProperty('dragging', active)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+
+    def set_drop_highlight(self, active):
+        if self.drop_zone.property('dragging') == active:
+            return
+        self.drop_zone.setProperty('dragging', active)
+        self.drop_zone.style().unpolish(self.drop_zone)
+        self.drop_zone.style().polish(self.drop_zone)
+        self.drop_zone.update()
+
     def choose_import(self):
         directory=texture_dialog_directory()
         with self.dialog_guard():
@@ -851,24 +1035,39 @@ class TexturePanel(QtWidgets.QWidget):
     def queue_import(self,paths):
         paths=tuple(paths)
         def apply():
-            if self.controller.stopped or self.import_open:return
-            if self.controller.scene_busy():self.show_error('Wait for the current operation to finish.');return
-            self.import_open=True
-            dialog=None
+            if self.controller.stopped or self.import_open or not paths:
+                return
+            if self.controller.scene_busy():
+                self.show_error('Wait for the current operation to finish.')
+                return
             try:
-                with self.dialog_guard():
-                    dialog=TextureImportDialog(self.controller,paths,self.controller.window)
-                    if dialog.exec_()==QtWidgets.QDialog.Accepted:
-                        cmds.optionVar(stringValue=('ssMaterialTextureDirectory',str(Path(paths[0]).parent)))
-                        self.status.setText('Assigned {} maps. Undo restores all assignments.'.format(dialog.assigned_count));self.status.show()
-                        self.invalidate()
-                        if self.material_uuid:self.refresh()
-                        self.controller.adjust_size()
-            except Exception as error:self.show_error(error)
-            finally:
-                self.import_open=False
-                if dialog is not None and isValid(dialog):dialog.deleteLater()
+                review = TextureImportDialog(self.controller,paths,self.window())
+            except (OSError, RuntimeError, ValueError) as error:
+                self.show_error(error)
+                return
+            self.import_review = review
+            self.import_open = True
+            review.finished.connect(lambda result: self.finish_import(review, result, paths))
+            # Open centered over the palette, kept on its screen.
+            area = self.window().screen().availableGeometry()
+            spot = self.window().frameGeometry().center() - review.rect().center()
+            review.move(max(area.left(), min(spot.x(), area.right() - review.width())),
+                        max(area.top(), min(spot.y(), area.bottom() - review.height())))
+            review.show()
         QtCore.QTimer.singleShot(0,apply)
+
+    def finish_import(self, review, result, paths):
+        self.import_open = False
+        self.import_review = None
+        if result == QtWidgets.QDialog.Accepted:
+            cmds.optionVar(stringValue=('ssMaterialTextureDirectory',str(Path(paths[0]).parent)))
+            self.status.setText('Assigned {} maps. Undo restores all assignments.'.format(review.assigned_count))
+            self.status.show()
+            self.invalidate()
+            if self.material_uuid:
+                self.refresh()
+        review.deleteLater()
+
     def dragEnterEvent(self,event):
         if mime_paths(event.mimeData()):event.acceptProposedAction()
         else:event.ignore()

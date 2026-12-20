@@ -569,6 +569,27 @@ SOURCE+=_simple_locate(_locate,'locate_multi_direct')
 SOURCE+=_simple_locate(_base[_base.index('__kernel void locate_multi('):_base.index('__kernel void commit_multi(')],'locate_multi')
 EXPERIMENTAL_SOURCE+=_simple_locate(_excluding,'locate_multi_excluding')
 
+# Dependent placements stay on the device. A lane whose sampled scan finds no
+# origin stops there; the host retries that shell with the full scan.
+SOURCE+=r'''
+__kernel void chain_next(__global int *alive, __global int *active,
+    __global const int *valid, __global uint *best, __global int *origins,
+    __global uint *output, int slots, int margin, int offset) {
+    int s=get_global_id(0); if(s>=slots) return;
+    if(offset>=0) { output[offset+s]=best[s]; alive[s]=alive[s] && best[s]!=0xffffffffu; }
+    alive[s]=alive[s] && valid[s]; active[s]=alive[s];
+    best[s]=0xffffffffu; origins[s]=margin;
+}
+__kernel void chain_flags(__global const int *alive, __global int *active,
+    __global const uint *best, __global int *origins, int slots,
+    int margin, int size, int step, int refining) {
+    int s=get_global_id(0); if(s>=slots) return;
+    int found=best[s]!=0xffffffffu;
+    active[s]=alive[s] && found==refining;
+    if(refining && found) origins[s]=max(margin,(int)(best[s]/4)/size-step+1);
+}
+'''
+
 EXPERIMENTAL_SOURCE+=r'''
 __kernel void sequence_begin(__global int *alive, __global int *active,
     __global const int *valid, __global uint *best, __global int *origins,

@@ -101,9 +101,16 @@ class FunctionDragGhost(QtWidgets.QWidget):
 
 class FunctionPicker(QtWidgets.QDialog):
     """Use Popup rather than exec: the editor remains available as a drop target."""
-    def __init__(self, editor, callback, *, draggable=True, title='Pie Menu Functions', catalog=None, parent=None):
-        super().__init__(parent if parent is not None else editor,
+    dismissed = QtCore.Signal()
+
+    def __init__(self, editor, callback, *, draggable=True, title='Pie Menu Functions', catalog=None,
+                 parent=None, embedded=False):
+        flags = QtCore.Qt.Widget if embedded else (
             QtCore.Qt.Popup | QtCore.Qt.FramelessWindowHint | QtCore.Qt.NoDropShadowWindowHint)
+        super().__init__(parent if parent is not None else editor, flags)
+        self.embedded = embedded
+        if embedded:
+            self.setWindowFlags(QtCore.Qt.Widget)
         self.editor,self.callback=editor,callback
         self.draggable=bool(draggable)
         self.catalog=tuple(pie.CATALOG if catalog is None else catalog)
@@ -114,10 +121,12 @@ class FunctionPicker(QtWidgets.QDialog):
         self.setObjectName('pieFunctionPalette')
         self.setWindowTitle(title)
         self.setModal(False)
-        self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
-        self.setAttribute(QtCore.Qt.WA_NoMouseReplay)
+        if not embedded:
+            self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+            self.setAttribute(QtCore.Qt.WA_NoMouseReplay)
         self.setAutoFillBackground(False)
-        self.setFixedWidth(326)
+        if not embedded:
+            self.setFixedWidth(326)
         self.setStyleSheet(
             'QLabel { color: #eeeeee; background: transparent; }'
             'QLabel[heading="true"] { color: #aaaaaa; padding-top: 9px; padding-bottom: 2px; }'
@@ -130,14 +139,21 @@ class FunctionPicker(QtWidgets.QDialog):
             'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }'
             'QToolButton#pieCatalogClose { background: #494949; color: #eeeeee; border: 0; border-radius: 11px; }'
             'QToolButton#pieCatalogClose:hover { background: #626262; }')
-        layout=QtWidgets.QVBoxLayout(self);layout.setContentsMargins(12,12,12,12);layout.setSpacing(8)
+        layout=QtWidgets.QVBoxLayout(self)
+        inset = 6 if embedded else 12
+        layout.setContentsMargins(inset, inset, inset, inset)
+        layout.setSpacing(4 if embedded else 8)
         header=QtWidgets.QHBoxLayout()
         self.title=QtWidgets.QLabel(title);self.title.setAlignment(QtCore.Qt.AlignCenter)
         header.addWidget(self.title,1)
         close=QtWidgets.QToolButton();close.setObjectName('pieCatalogClose');close.setText('×')
         close.setFixedSize(22,22);close.setToolTip('Close');close.clicked.connect(self.close)
         header.addWidget(close);layout.addLayout(header)
-        self.search=QtWidgets.QLineEdit();self.search.setPlaceholderText('Search functions...')
+        if embedded:
+            self.title.hide()
+            close.hide()
+        self.search=QtWidgets.QLineEdit()
+        self.search.setPlaceholderText('Find an action…' if embedded else 'Search functions...')
         self.search.setClearButtonEnabled(True);layout.addWidget(self.search)
         self.scroll=QtWidgets.QScrollArea();self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
@@ -150,12 +166,20 @@ class FunctionPicker(QtWidgets.QDialog):
                 heading=QtWidgets.QLabel(group);heading.setProperty('heading',True)
                 rows.addWidget(heading);self.groups[group]=[heading,[]]
             button=FunctionButton(self,action,group,title)
+            if embedded:
+                button.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
             self.buttons.append(button);self.groups[group][1].append(button);rows.addWidget(button)
         self.empty=QtWidgets.QLabel('No matching functions');self.empty.setAlignment(QtCore.Qt.AlignCenter)
         self.empty.hide();rows.addWidget(self.empty);rows.addStretch()
         self.scroll.setWidget(self.contents);layout.addWidget(self.scroll,1)
         self.search.textChanged.connect(self.filter_functions)
-        self.resize(self.width(),480)
+        if embedded:
+            self.scroll.setFixedHeight(112)
+            self.search.setFixedHeight(25)
+            self.search.setStyleSheet('QLineEdit { background:#1d1d1d; padding:0 6px; min-height:0; }')
+            localize(self)
+        else:
+            self.resize(self.width(),480)
 
     def filter_functions(self, text):
         text=text.casefold().strip()
@@ -182,7 +206,17 @@ class FunctionPicker(QtWidgets.QDialog):
         if (button is not None and button.isEnabled() and not self.dragging and
                 (not self.draggable or self.editor.editing)):
             self.callback(action)
-            self.close()
+            if self.embedded:
+                self.dismissed.emit()
+            else:
+                self.close()
+
+    def keyPressEvent(self, event):
+        if self.embedded and event.key() == QtCore.Qt.Key_Escape:
+            self.dismissed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def start_drag(self, button, global_point=None):
         if not self.draggable or self.dragging or not self.editor.editing:return
@@ -275,7 +309,8 @@ class FunctionPicker(QtWidgets.QDialog):
     def hideEvent(self, event):
         if self.dragging:self.finish_pointer(cancel=True)
         super().hideEvent(event)
-        self.deleteLater()
+        if not self.embedded:
+            self.deleteLater()
 
     def closeEvent(self, event):
         if self.dragging:self.finish_pointer(cancel=True)
@@ -283,9 +318,13 @@ class FunctionPicker(QtWidgets.QDialog):
         self.deleteLater()
 
     def paintEvent(self, event):
-        painter=QtGui.QPainter(self);painter.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-        painter.fillRect(self.rect(),QtCore.Qt.transparent)
-        painter.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
+        painter = QtGui.QPainter(self)
+        if not self.embedded:
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QtCore.Qt.transparent)
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
         painter.setRenderHint(QtGui.QPainter.Antialiasing);painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(QtGui.QColor('#303030'));painter.drawRoundedRect(QtCore.QRectF(self.rect()),14,14)
+        painter.setBrush(QtGui.QColor('#1d1d1d' if self.embedded else '#303030'))
+        radius = 7 if self.embedded else 14
+        painter.drawRoundedRect(QtCore.QRectF(self.rect()), radius, radius)
         painter.end()

@@ -35,6 +35,10 @@ class ColorOverlay(QtWidgets.QWidget):
         self.bounds_provider = bounds_provider
         self.payload = []
         self.selected_points = []
+        self.tiles = []
+        self.hot_tiles = frozenset()
+        self.hover_tile = None
+        self.carried_tiles = None
         self.distortion = []
         self.distortion_polygons = []
         self.distortion_polygon_cache = {}
@@ -78,7 +82,7 @@ class ColorOverlay(QtWidgets.QWidget):
         geometry = QtCore.QRect(viewport.mapToGlobal(QtCore.QPoint(0, 0)), viewport.size())
         if self.geometry() != geometry:
             self.setGeometry(geometry)
-        visible = bool(self.payload or self.distortion or self.selected_points) and viewport.isVisible() and not viewport.window().isMinimized()
+        visible = bool(self.payload or self.distortion or self.selected_points or self.tiles) and viewport.isVisible() and not viewport.window().isMinimized()
         if self.isVisible() != visible:
             self.setVisible(visible)
 
@@ -94,6 +98,7 @@ class ColorOverlay(QtWidgets.QWidget):
             self.setUpdatesEnabled(False)
             self.payload = []
             self.selected_points = []
+            self.tiles = []
             self.distortion = []
             self.distortion_polygons = []
             self.distortion_polygon_cache.clear()
@@ -105,11 +110,12 @@ class ColorOverlay(QtWidgets.QWidget):
             return False
         if event.type() in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
                             QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.Wheel,
+                            QtCore.QEvent.MouseButtonDblClick, QtCore.QEvent.Leave,
                             QtCore.QEvent.KeyRelease, QtCore.QEvent.Resize,
                             QtCore.QEvent.Show):
             input_callback = getattr(self, 'interaction_changed', None)
-            if input_callback is not None and watched is self.viewport:
-                input_callback(event)
+            if input_callback is not None and watched is self.viewport and input_callback(self, event):
+                return True  # A group square is being dragged: the Maya tool must not see this event.
             callback = getattr(self, 'view_changed', None)
             if callback is not None:
                 callback()
@@ -140,6 +146,105 @@ class ColorOverlay(QtWidgets.QWidget):
         self.sync_geometry()
         if changed:
             self.update()
+
+    def set_tiles(self, tiles):
+        if tiles != self.tiles:
+            self.tiles = tiles
+            self.sync_geometry()
+            self.update()
+
+    def set_hot_tiles(self, ids):
+        if ids != self.hot_tiles:
+            self.hot_tiles = ids
+            self.update()
+
+    def set_hover_tile(self, group_id):
+        if group_id != self.hover_tile:
+            self.hover_tile = group_id
+            self.update()
+
+    def set_carried_tiles(self, carried):
+        """None, or (group IDs, pointer offset, target offset, blocked, [(color, outline segments)]) in UV units."""
+        if carried is not None or self.carried_tiles is not None:
+            self.carried_tiles = carried
+            self.update()
+
+    def _tile_rects(self, cell, bounds):
+        """Square and its name strip, the drag handle."""
+        u, v = cell
+        rect = QtCore.QRectF(project_uv((u, v+.5), bounds, self.width(), self.height()),
+                             project_uv((u+.5, v), bounds, self.width(), self.height())).adjusted(2, 2, -2, -2)
+        return rect, QtCore.QRectF(rect.x(), rect.y(), rect.width(), min(22., rect.height()/3))
+
+    def tile_strip(self, point):
+        bounds = self.bounds_provider()
+        for tile in self.tiles:
+            rect, strip = self._tile_rects(tile[1], bounds)
+            if rect.width() >= 12 and strip.contains(QtCore.QPointF(point)):
+                return tile[0]
+        return None
+
+    def _draw_tiles(self, painter, bounds):
+        """Group squares; a carried one follows the pointer, its target quarter is dashed."""
+        ids, offset, goal, blocked, outlines = self.carried_tiles or ((), None, None, False, ())
+        self._draw_squares(painter, bounds, [tile for tile in self.tiles if tile[0] not in ids])
+        if not ids:
+            return
+        moved = lambda cell, by: (cell[0]+by[0], cell[1]+by[1])
+        carried = [tile for tile in self.tiles if tile[0] in ids]
+        for group_id, cell, rgb, *_ in carried:
+            color = QtGui.QColor('#ff6b6f') if blocked else QtGui.QColor.fromRgbF(*rgb)
+            painter.setPen(QtGui.QPen(color, 2., QtCore.Qt.DashLine))
+            color.setAlphaF(.2)
+            painter.setBrush(color)
+            painter.drawRoundedRect(self._tile_rects(moved(cell, goal), bounds)[0], 3, 3)
+        self._draw_squares(painter, bounds, [(tile[0], moved(tile[1], offset), *tile[2:]) for tile in carried])
+        left, right, bottom, top = bounds
+        scale = np.array((self.width()/(right-left), -self.height()/(top-bottom)))
+        for rgb, segments in outlines:
+            painter.setPen(QtGui.QPen(QtGui.QColor.fromRgbF(*rgb), 1.5))
+            points = ((segments+offset-(left, top))*scale).reshape(-1, 4)
+            painter.drawLines([QtCore.QLineF(*line) for line in points.tolist()])
+
+    def _draw_squares(self, painter, bounds, tiles):
+        """Labels keep 12 px at every zoom."""
+        font = QtGui.QFont('Segoe UI')
+        font.setPixelSize(12)
+        bold = QtGui.QFont(font)
+        bold.setWeight(QtGui.QFont.DemiBold)
+        for group_id, cell, rgb, name, density, count in tiles:
+            rect, strip = self._tile_rects(cell, bounds)
+            if rect.width() < 4 or not rect.intersects(QtCore.QRectF(self.rect())):
+                continue
+            hot = group_id in self.hot_tiles
+            color = QtGui.QColor.fromRgbF(*rgb)
+            painter.setPen(QtGui.QPen(color, 3. if hot else 1.5))
+            color.setAlphaF(.36 if hot else .13)
+            painter.setBrush(color)
+            painter.drawRoundedRect(rect, 3, 3)
+            color.setAlphaF(.62 if group_id == self.hover_tile else .3)
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(strip, 3, 3)
+            if rect.width() < 48:
+                continue
+            text = rect.adjusted(7, 0, -7, -5)
+            title = strip.adjusted(7, 0, -7, 0)
+            wide = rect.width() > 95
+            detail = density if wide else str(count)
+            space = text.width()-QtGui.QFontMetricsF(font).horizontalAdvance(detail)-6
+            painter.setFont(bold)
+            painter.setPen(QtGui.QColor('#f2f2f2'))
+            painter.drawText(title, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                             QtGui.QFontMetricsF(bold).elidedText(name, QtCore.Qt.ElideRight, space))
+            painter.setFont(font)
+            painter.setPen(QtGui.QColor('#d2d2d2'))
+            painter.drawText(title, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, detail)
+            if wide:
+                painter.drawText(text, QtCore.Qt.AlignLeft | QtCore.Qt.AlignBottom,
+                                 '{} shell{}'.format(count, '' if count == 1 else 's'))
+                if not count:
+                    painter.drawText(text, QtCore.Qt.AlignCenter, 'Drop shells here')
 
     def set_selected_points(self, points):
         changed = points != self.selected_points
@@ -376,13 +481,15 @@ class ColorOverlay(QtWidgets.QWidget):
             painter.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
             painter.fillRect(self.rect(), QtCore.Qt.transparent)
             painter.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
-            if not self.payload and not self.distortion and not self.selected_points:
+            if not self.payload and not self.distortion and not self.selected_points and not self.tiles:
                 return
             bounds = self.bounds_provider()
             # Validate before painting, including when payload groups are empty.
             project_uv((0., 0.), bounds, self.width(), self.height())
             painter.setRenderHint(QtGui.QPainter.Antialiasing)
             painter.setClipRect(self.rect())
+            painter.setPen(QtCore.Qt.NoPen)
+            self._draw_tiles(painter, bounds)
             painter.setPen(QtCore.Qt.NoPen)
             self._draw_distortion(painter, bounds)
             left, right, bottom, top = bounds
@@ -437,6 +544,7 @@ class ColorOverlay(QtWidgets.QWidget):
         self.setUpdatesEnabled(False)
         self.payload = []
         self.selected_points = []
+        self.tiles = []
         self.distortion = []
         self.distortion_polygons = []
         self.distortion_polygon_cache.clear()
