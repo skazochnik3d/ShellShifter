@@ -2808,7 +2808,7 @@ def _build_window(popup):
     # Manual pins act once on the selected UVs or edges.
     for axis, side in (('H', 'horizontally'), ('V', 'vertically')):
         manual_button = button(axis + ' pin', partial(uv.mark, axis), pin_axis_row, compact=True)
-        manual_button.setToolTip('Pin the selected UV points or edges ' + side + '.')
+        manual_button.setToolTip('Pin the selected UV points or edges ' + side + '.\nTwo points per shell pin the shortest UV path between them.')
         manual_button.setIcon(pin_axis_icon(axis))
         manual_button.setIconSize(QtCore.QSize(10, 10))
         manual_button.setFixedHeight(29)

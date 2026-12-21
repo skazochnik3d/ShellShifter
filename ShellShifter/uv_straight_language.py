@@ -54,6 +54,7 @@ TOOLTIPS = {
     'V pin': 'V пин',
     'Pin the selected UV points or edges horizontally.': 'Закрепить выбранные UV-точки или рёбра по горизонтали.',
     'Pin the selected UV points or edges vertically.': 'Закрепить выбранные UV-точки или рёбра по вертикали.',
+    'Two points per shell pin the shortest UV path between them.': 'Две точки на шелле закрепляют кратчайший UV-путь между ними.',
     'Unpin': 'Снять',
     'Edit Pins': 'Редактировать пины',
     'Straighten Quads': 'Квады',

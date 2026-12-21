@@ -2,6 +2,7 @@
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from functools import partial
+import heapq
 import math
 import statistics
 import traceback
@@ -14,7 +15,7 @@ import maya.api.OpenMaya as om
 
 WINDOW = 'uvStraightQtWindowWorkspaceControl'
 PRODUCT_NAME = 'ShellShifter'
-VERSION = '1.4.266'
+VERSION = '1.4.267'
 MARK_ATTR = 'uvStraightConstraints'
 _preview = None
 _window = None
@@ -454,15 +455,75 @@ def _topology(mesh):
 def _marks(mesh):
     data = _mark_data(mesh).get(mesh.uv_set, {})
     if data and data.get('topology') != _topology(mesh):
-        # Ignore stale indices without mutating the scene from overlay reads.
-        # Undoing a topology edit makes the previous marks valid again.
-        return []
+        # UV ids changed (Maya Cut/Sew, projection): follow polygon corners.
+        # Never mutate the scene from overlay reads; Undo restores the old ids.
+        key = (data.get('topology'), json.dumps(data.get('groups')))
+        cached = getattr(mesh, '_followed_marks', None)
+        if cached is None or cached[0] != key:
+            cached = mesh._followed_marks = (key, _follow_corners(mesh, data))
+        return cached[1]
     return data.get('groups', [])
+
+
+def _corner_uvs(mesh):
+    """UV id of every polygon corner and the next corner, keyed by mesh half-edge."""
+    cached = getattr(mesh, '_corner_uv_map', None)
+    if cached is None:
+        # shortcut: non-manifold meshes repeat half-edges, the last face wins.
+        uvs, following = {}, {}
+        for ids, vertices in zip(mesh.faces, mesh.face_vertices):
+            n = len(vertices)
+            for k in range(n):
+                key = (vertices[k], vertices[(k+1) % n])
+                uvs[key] = ids[k]
+                following[key] = (vertices[(k+1) % n], vertices[(k+2) % n])
+        cached = mesh._corner_uv_map = (uvs, following)
+    return cached
+
+
+def _follow_corners(mesh, data):
+    """Rebuild guides on new UV ids from their stored polygon corners."""
+    corners = data.get('corners')
+    if not corners or data.get('vertices') != mesh.fn.numVertices:
+        return []  # Old data or a modelling edit: corners cannot be trusted.
+    uvs, following = _corner_uvs(mesh)
+    keys = {int(i): [tuple(k) for k in ks] for i, ks in corners.items()}
+    owner = {k: i for i, ks in keys.items() for k in ks}
+    result = []
+    for group in data.get('groups', []):
+        ids = set(group['ids'])
+        edge_mode = group.get('mode') == 'edge'
+        chain = {frozenset(p) for p in zip(group['ids'], group['ids'][1:])}
+        edges = set()
+        for a in ids:
+            for k in keys.get(a, ()):
+                k2 = following.get(k)
+                b = owner.get(k2)
+                if (b not in ids or k not in uvs or k2 not in uvs or
+                        (edge_mode and frozenset((a, b)) not in chain)):
+                    continue
+                edges.add(tuple(sorted((uvs[k], uvs[k2]))))
+        if edge_mode:
+            try:
+                parts = [path for path, _ in _auto_paths(edges)]
+            except ValueError:  # A cut ending inside the guide makes it branch.
+                parts = [list(pair) for pair in sorted(edges)]
+        else:
+            moved = {uvs[k] for i in ids for k in keys.get(i, ()) if k in uvs}
+            parts = [sorted(shell & moved) for shell in mesh.all_shells()]
+        result.extend(dict(group, ids=part) for part in parts if len(part) > 1)
+    return result
 
 
 def _save_marks(mesh, groups):
     data = _mark_data(mesh)
-    data[mesh.uv_set] = {'topology': _topology(mesh), 'groups': groups, 'format': 2}
+    ids = {i for g in groups for i in g['ids']}
+    corners = defaultdict(list)
+    for key, uv_id in _corner_uvs(mesh)[0].items():
+        if uv_id in ids:
+            corners[str(uv_id)].append(list(key))
+    data[mesh.uv_set] = {'topology': _topology(mesh), 'groups': groups, 'format': 2,
+                         'vertices': mesh.fn.numVertices, 'corners': corners}
     if not cmds.attributeQuery(MARK_ATTR, node=mesh.name, exists=True):
         cmds.addAttr(mesh.name, longName=MARK_ATTR, dataType='string')
     cmds.setAttr(mesh.name + '.' + MARK_ATTR, json.dumps(data), type='string')
@@ -510,6 +571,60 @@ def _release_native_pins(mesh, ids):
         Mesh(mesh.path).write(positions)
 
 
+def _selected_edge_pairs(mesh, selection):
+    """UV pairs of the selected mesh edges, on the seam sides picked in the UV Editor."""
+    edges = {}
+    for item in selection:
+        if '.e[' not in item:
+            continue
+        owner, index = item.rsplit('.e[', 1)
+        sl = om.MSelectionList()
+        sl.add(owner)
+        path = sl.getDagPath(0)
+        if path.node().hasFn(om.MFn.kTransform):
+            path.extendToShape()
+        if path.fullPathName() == mesh.name:
+            edges[int(index[:-1])] = mesh.edge_uvs[int(index[:-1])]
+    # A mesh edge has no seam side; the UV Editor click/marquee picks it.
+    import sys
+    picker = sys.modules.get('uv_straight_pick')
+    return {tuple(sorted(pair)) for pair in
+            (picker.clicked_seam_sides(mesh, edges) if picker is not None else
+             {pair for sides in edges.values() for pair in sides})}
+
+
+def _uv_path(mesh, shell, start, end):
+    """Shortest UV edge path start..end in one shell (UV length).
+
+    Two border points stay on the shell border when it connects them;
+    returns None when no edge path exists."""
+    pairs = {tuple(sorted(p)) for sides in mesh.edge_uvs.values() for p in sides if p[0] in shell}
+    border = _border_pairs(mesh, [shell])
+    on_border = {i for pair in border for i in pair}
+    for candidates in ((border, pairs) if {start, end} <= on_border else (pairs,)):
+        graph = defaultdict(list)
+        for a, b in candidates:
+            weight = max(math.dist(mesh.points[a], mesh.points[b]), 1e-12)
+            graph[a].append((b, weight))
+            graph[b].append((a, weight))
+        previous, distances, queue = {}, {start: 0.}, [(0., start)]
+        while queue:
+            distance, current = heapq.heappop(queue)
+            if current == end:
+                path = [end]
+                while path[-1] != start:
+                    path.append(previous[path[-1]])
+                return path[::-1]
+            if distance > distances[current]:
+                continue
+            for following, weight in graph[current]:
+                if distance + weight < distances.get(following, float('inf')):
+                    distances[following] = distance + weight
+                    previous[following] = current
+                    heapq.heappush(queue, (distance + weight, following))
+    return None
+
+
 def mark(axis='H'):
     """Store custom directional constraints without native pins or UV movement."""
     _axis(axis)
@@ -524,23 +639,17 @@ def mark(axis='H'):
     for mesh in meshes:
         groups = []
         if edge_mode:
-            pairs = set()
-            for item in selection:
-                owner, index = item.rsplit('.e[', 1)
-                sl = om.MSelectionList()
-                sl.add(owner)
-                path = sl.getDagPath(0)
-                if path.node().hasFn(om.MFn.kTransform):
-                    path.extendToShape()
-                if path.fullPathName() == mesh.name:
-                    pairs.update(mesh.edge_uvs[int(index[:-1])])
+            pairs = _selected_edge_pairs(mesh, selection)
             groups = [{'axis': axis, 'ids': chain, 'mode': 'edge'} for chain in _chains(pairs)]
         else:
             for shell in mesh.shells():
                 ids = shell & mesh.selected
                 if len(ids) < 2:
                     raise ValueError('Select at least two UVs per shell.')
-                groups.append({'axis': axis, 'ids': sorted(ids), 'mode': 'uv'})
+                # Two points pin the shortest UV edge path between them.
+                path = _uv_path(mesh, shell, *sorted(ids)) if len(ids) == 2 else None
+                groups.append({'axis': axis, 'ids': path, 'mode': 'edge'} if path else
+                              {'axis': axis, 'ids': sorted(ids), 'mode': 'uv'})
         old = _marks(mesh)
         for group in groups:
             # A new guide replaces overlapping guides; a shared corner is valid.
@@ -1559,11 +1668,36 @@ def unpin(whole_shell=False,axes=None):
         axes=frozenset(axes)
         if not axes<=set(('H','V')):raise ValueError('Choose H and/or V.')
         if not axes:return
-    _, meshes = pin_selection()
+    selection, meshes = pin_selection()
+    # Edges or UV points remove only their own guide segments, not whole guides.
+    edge_mode = not whole_shell and bool(selection) and all('.e[' in s for s in selection)
+    uv_mode = not whole_shell and bool(selection) and all('.map[' in s for s in selection)
     plans = []
     for mesh in meshes:
         ids = set().union(*mesh.shells()) if whole_shell else set(mesh.selected)
         groups = _marks(mesh)
+        if edge_mode or uv_mode:
+            if edge_mode:
+                cut, ids = _selected_edge_pairs(mesh, selection), set()
+            else:
+                guide = {tuple(sorted(p)) for g in groups for p in _marked_pairs(mesh, g)}
+                cut = {p for p in guide if p[0] in ids and p[1] in ids}
+                # A lone selected point drops the guide segments that touch it.
+                lone = ids - {i for p in cut for i in p}
+                cut |= {p for p in guide if lone & set(p)}
+            kept = []
+            for group in groups:
+                if axes is not None and group['axis'] not in axes:
+                    kept.append(group)
+                elif _marked_pairs(mesh, group):
+                    kept.extend(_trim_mark(mesh, group, set(), cut))
+                else:
+                    # Manual UV marks without connecting edges lose the selected points.
+                    kept.extend(_trim_mark(mesh, group, ids))
+            # Native Maya pins on the cut points go too, unless a kept guide owns them.
+            released = (ids | {i for p in cut for i in p} | {i for g in groups for i in g['ids']}) - {i for g in kept for i in g['ids']}
+            plans.append((mesh, released, kept))
+            continue
         removed = [group for group in groups if set(group['ids']) & ids and (axes is None or group['axis'] in axes)]
         kept = [group for group in groups if not set(group['ids']) & ids or (axes is not None and group['axis'] not in axes)]
         if axes is not None and len(axes)<2:

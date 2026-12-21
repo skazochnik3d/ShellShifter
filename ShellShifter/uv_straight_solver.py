@@ -846,7 +846,10 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
         if relax_bridge:
             # Unfold changes coordinates only: retain topology and shell IDs,
             # but always read fresh evaluated UV arrays after the native stage.
-            mesh=copy(initial_meshes[name]);u,v=mesh.fn.getUVs(mesh.uv_set)
+            # Writing UVs to a mesh with construction history inserts a node,
+            # which leaves the earlier MFnMesh empty (0 vertices): rebind it.
+            import maya.api.OpenMaya as om
+            mesh=copy(initial_meshes[name]);mesh.fn=om.MFnMesh(mesh.path);u,v=mesh.fn.getUVs(mesh.uv_set)
             mesh.points=dict(enumerate(zip(u,v)))
         else:mesh=initial_meshes[name]
         # Some Maya versions let untangleUV move native pins. Restore their

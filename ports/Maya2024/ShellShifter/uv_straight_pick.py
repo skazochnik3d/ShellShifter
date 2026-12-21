@@ -1,6 +1,8 @@
 """Click UV segments to add or remove custom H/V guides."""
 import uv_straight_keymaps as keymaps
 import math
+import sys
+import time
 import heapq
 import weakref
 from collections import defaultdict
@@ -15,6 +17,51 @@ _saved_state = (_previous_session.snapshot() if _previous_session is not None el
 if _previous_session is not None:
     _previous_session.detach_filter()
 _session = None
+# UV-space rectangles of the clicks/marquees that built the current selection.
+_edge_gestures = globals().get('_edge_gestures') or {'press': None, 'pending': None, 'committed': []}
+
+
+def _segment_in_rect(a, b, rect):
+    """Liang-Barsky: does segment a-b touch rect (umin, vmin, umax, vmax)?"""
+    t0, t1 = 0., 1.
+    du, dv = b[0]-a[0], b[1]-a[1]
+    for p, q in ((-du, a[0]-rect[0]), (du, rect[2]-a[0]), (-dv, a[1]-rect[1]), (dv, rect[3]-a[1])):
+        if p == 0:
+            if q < 0:return False
+            continue
+        t = q/p
+        if p < 0:t0 = max(t0, t)
+        else:t1 = min(t1, t)
+        if t0 > t1:return False
+    return True
+
+
+def _apply_gesture(gesture):
+    """Fold one selecting gesture into the rectangles behind the selection."""
+    if gesture['applied']:return
+    gesture['applied']=True
+    if gesture['mode']=='replace':_edge_gestures['committed']=[gesture['rect']]
+    elif gesture['mode']=='add':_edge_gestures['committed'].append(gesture['rect'])
+
+
+def clicked_seam_sides(mesh, edges, rects=None):
+    """UV pairs of the selected edges, keeping only the seam sides the user picked.
+
+    edges maps a mesh edge to its UV pairs (two on a seam). A side touched by a
+    click/marquee wins; an untouched seam edge (e.g. the rest of a double-click
+    loop) keeps the sides on the touched shells; with no evidence, both sides."""
+    rects = _edge_gestures['committed'] if rects is None else rects
+    if not rects:
+        return {pair for sides in edges.values() for pair in sides}
+    points, shells = mesh.points, mesh.shell_ids
+    hit = {pair for sides in edges.values() for pair in sides
+           if any(_segment_in_rect(points[pair[0]], points[pair[1]], r) for r in rects)}
+    touched_shells = {shells[pair[0]] for pair in hit}
+    keep = set()
+    for sides in edges.values():
+        keep.update([p for p in sides if p in hit] or
+                    [p for p in sides if shells[p[0]] in touched_shells] or sides)
+    return keep
 
 
 def closest_segment(position, candidates, radius=8.):
@@ -268,6 +315,48 @@ class PickerSession(QtCore.QObject):
         # Inference runs on demand at the next click/overlay refresh. Keeping H/V
         # enabled must not add topology reads to Maya's selection callbacks.
         self.selection_key=None
+        # A selection change during or right after a UV Editor gesture comes
+        # from it; any other change (script, viewport, undo) drops the sides.
+        state=_edge_gestures;pending=state['pending']
+        if state['press'] is not None:
+            state['press_changed']=True
+        elif pending is not None and time.monotonic()-pending['time']<1.:
+            _apply_gesture(pending)
+        else:
+            state['committed']=[]
+
+    def record_gesture(self, watched, kind, event):
+        """Remember where a UV Editor click or marquee ran, in UV space."""
+        state=_edge_gestures
+        manager=getattr(sys.modules.get('uv_straight_native'),'_manager',None)
+        if kind==QtCore.QEvent.MouseButtonPress:
+            # Qt re-delivers an ignored press to parent widgets; keep the first.
+            if state['press'] is not None and state['press'][4]==event.timestamp():return
+            state['press']=None;state['press_changed']=False
+            if manager is None or not isinstance(watched,QtWidgets.QWidget):return
+            for layer in list(manager.editors.values()):
+                if not isValid(layer) or not isValid(layer.viewport):continue
+                port=layer.viewport
+                if not port.isVisible() or not (watched==port or port.isAncestorOf(watched)):continue
+                try:bounds=manager.bounds() if manager.bound_viewport is port else layer.uv_bounds
+                except ValueError:bounds=layer.uv_bounds
+                if bounds:state['press']=(port,port.mapFromGlobal(QtGui.QCursor.pos()),tuple(bounds),event.modifiers(),event.timestamp())
+                return
+            return
+        if state['press'] is None:return
+        port,start,(left,right,bottom,top),modifiers,_=state['press'];state['press']=None
+        if not isValid(port) or port.width()<=0 or port.height()<=0 or right<=left or top<=bottom:return
+        end=port.mapFromGlobal(QtGui.QCursor.pos())
+        su,sv=(right-left)/port.width(),(top-bottom)/port.height()
+        x0,x1=sorted((start.x(),end.x()));y0,y1=sorted((start.y(),end.y()))
+        # A click reaches the nearest edge within 8 px; a marquee is exact.
+        pad=8. if (end-start).manhattanLength()<QtWidgets.QApplication.startDragDistance() else 0.
+        rect=(left+(x0-pad)*su,top-(y1+pad)*sv,left+(x1+pad)*su,top-(y0-pad)*sv)
+        shift=(modifiers&QtCore.Qt.ShiftModifier)==QtCore.Qt.ShiftModifier
+        ctrl=(modifiers&QtCore.Qt.ControlModifier)==QtCore.Qt.ControlModifier
+        mode='remove' if ctrl and not shift else 'add' if shift else 'replace'
+        state['pending']=dict(rect=rect,mode=mode,time=time.monotonic(),applied=False)
+        if state.get('press_changed'):_apply_gesture(state['pending'])
 
     def refresh_selection(self):
         from uv_straight_pin_cache import _action_cache
@@ -421,6 +510,9 @@ class PickerSession(QtCore.QObject):
         if self.replaying_press:
             return False
         kind = event.type()
+        if kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease) and event.button() == QtCore.Qt.LeftButton:
+            try:self.record_gesture(watched, kind, event)
+            except (RuntimeError, ValueError, TypeError):_edge_gestures['press']=None
         if self.pending_press is None and kind not in (QtCore.QEvent.MouseButtonPress,QtCore.QEvent.KeyPress):
             return False
         app=QtWidgets.QApplication.instance()

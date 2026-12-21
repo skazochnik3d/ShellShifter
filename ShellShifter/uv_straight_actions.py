@@ -21,7 +21,10 @@ CATALOG = (
     ('stack_shells', 'Unwrap', 'Stack Similar Shells'),
     ('match_uvs', 'Unwrap', 'Transfer UVs'),
     ('unpin', 'Unwrap', 'Unpin'),
+    ('mark_h', 'Unwrap', 'Mark H'),
+    ('mark_v', 'Unwrap', 'Mark V'),
     ('pin_axis_h', 'Unwrap', 'Toggle H Pin Axis'),
+    ('pick_axes_auto', 'Unwrap', 'Automatic Pin Axis Selection'),
     ('pin_axis_v', 'Unwrap', 'Toggle V Pin Axis'),
     ('pack_uvs', 'Packing', 'Pack UVs'),
     ('pack_to_other', 'Packing', 'Pack to Other'),
@@ -32,14 +35,11 @@ CATALOG = (
     ('shell_groups', 'Packing', 'Shell Groups'),
     ('texture_transfer', 'Packing', 'Texture Transfer'),
     ('transfer_connect', 'Packing', 'Transfer & Connect Textures'),
-    ('mark_h', 'Unwrap', 'Mark H'),
-    ('mark_v', 'Unwrap', 'Mark V'),
     ('auto_hv', 'Unwrap', 'Mark Auto H/V'),
     ('pick_toggle', 'Unwrap', 'Edit Pins'),
     ('pick_auto', 'Unwrap', 'Segment Picker: Automatic H/V'),
     ('pick_h', 'Unwrap', 'Segment Picker: H'),
     ('pick_v', 'Unwrap', 'Segment Picker: V'),
-    ('pick_axes_auto', 'Unwrap', 'Automatic Pin Axis Selection'),
     ('wireframe', 'Display', 'Wireframe'),
     ('show_pins', 'Display', 'Toggle H/V Pins'),
     ('distortion', 'Display', 'Toggle Distortion'),
@@ -87,8 +87,8 @@ CATALOG = (
 )
 BY_ID = {action: (group, title) for action, group, title in CATALOG}
 _LEGACY_ONLY = frozenset((
-    'pack_to_other', 'mark_h', 'mark_v', 'auto_hv', 'pick_toggle', 'pick_auto',
-    'pick_h', 'pick_v', 'pick_axes_auto', 'checker_gray', 'checker_color', 'overlap_check',
+    'auto_hv', 'pick_toggle', 'pick_auto',
+    'pick_h', 'pick_v', 'checker_gray', 'checker_color', 'overlap_check',
 ))
 # Old IDs still resolve for saved menus and shortcuts, but are not offered
 # for new assignments.
@@ -104,7 +104,7 @@ BUTTON_IDS.update({'÷2': 'tiles_down', '×2': 'tiles_up', 'Get': 'density_get',
 # Keep pie entries and its function picker consistent with those visible controls;
 # the descriptive catalog above remains useful for shortcut registration.
 BUTTON_TITLES = dict(
-    pick_auto='Edit Pins', pick_h='H', pick_v='V',pick_axes_auto='Auto H/V',auto_hv='Mark Auto H/V',
+    pick_auto='Edit Pins', pick_h='H', pick_v='V',pick_axes_auto='Auto H/V',mark_h='H pin',mark_v='V pin',auto_hv='Mark Auto H/V',
     checker_gray='Gray Squares', checker_color='Color Labels',
     tiles_down='÷2', tiles_up='×2', show_pins='Pins', scene_colors='Show Done',
     pin_axis_h='H', pin_axis_v='V', material_clear='Clear',
@@ -147,6 +147,8 @@ TOOLTIP_LABELS = {
     'Mark V': 'Mark V',
     'Auto H/V': 'Auto H/V',
     'Mark Auto H/V': 'Mark Auto H/V',
+    'H pin': 'H pin',
+    'V pin': 'V pin',
     'Unpin': 'Unpin',
     'Edit Pins': 'Edit Pins',
     'Segment Picker: Automatic H/V': 'Segment Picker: Automatic H/V',
