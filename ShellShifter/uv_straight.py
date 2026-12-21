@@ -15,7 +15,7 @@ import maya.api.OpenMaya as om
 
 WINDOW = 'uvStraightQtWindowWorkspaceControl'
 PRODUCT_NAME = 'ShellShifter'
-VERSION = '1.4.267'
+VERSION = '1.4.268'
 MARK_ATTR = 'uvStraightConstraints'
 _preview = None
 _window = None
@@ -967,8 +967,46 @@ def _unfold_new_shells(mesh):
                     pinUvBorder=False, applyToShell=True, useScale=False)
 
 
-def _shell_orientation(mesh, shell, reference):
-    """Rigid orientation: longest straight border, or camera-reference fit.
+def _straight_side(points, paths, tolerance):
+    """Straightest long border run as (score, dx, dy).
+
+    Score is the run's chord minus ten times its bow from that chord, so a
+    flat side beats an equally long gentle arc or a curved cap.
+    """
+    best = (0., 0., 0.)
+    cosine = math.cos(math.radians(10.))
+    for path, closed in paths:
+        vectors = [(points[b][0] - points[a][0], points[b][1] - points[a][1])
+                   for a, b in zip(path, path[1:])]
+        # Compare to the starting direction, not only neighbouring edges:
+        # a finely tessellated circle must never become one straight side.
+        for start, (dx, dy) in enumerate(vectors):
+            length = math.hypot(dx, dy)
+            if length < 1e-12:
+                continue
+            count = 1
+            limit = len(vectors) if closed else len(vectors) - start
+            for offset in range(1, limit):
+                vx, vy = vectors[(start + offset) % len(vectors)]
+                size = math.hypot(vx, vy)
+                if size >= 1e-12 and (dx * vx + dy * vy) / (length * size) < cosine:
+                    break
+                count += 1
+            run = [points[path[(start + k) % len(vectors) if closed else start + k]]
+                   for k in range(count + 1)]
+            x, y = run[-1][0] - run[0][0], run[-1][1] - run[0][1]
+            span = math.hypot(x, y)
+            if span < 1e-12:
+                continue
+            bow = max(abs((p[0] - run[0][0]) * y - (p[1] - run[0][1]) * x) for p in run) / span
+            score = span - 10. * bow
+            if score > best[0] + tolerance:
+                best = (score, x, y)
+    return best
+
+
+def _shell_orientation(mesh, shell, reference, border_pairs=None):
+    """Rigid orientation: straightest long border, or camera-reference fit.
 
     Join subdivided sides before measuring them. Short facets of round borders
     must not determine orientation. No UV lengths or angles are changed here.
@@ -981,35 +1019,11 @@ def _shell_orientation(mesh, shell, reference):
     box_center = [(a + b) * .5 for a, b in zip(lo, hi)]
     diameter = 2 * max(math.hypot(points[i][0] - box_center[0],
                                   points[i][1] - box_center[1]) for i in ids)
-    best = (0., 0., 0.)
     try:
-        paths = _auto_paths(_border_pairs(mesh, [shell]))
+        paths = _auto_paths(_border_pairs(mesh, [shell]) if border_pairs is None else border_pairs)
     except ValueError:
         paths = []
-    cosine = math.cos(math.radians(10.))
-    for path, closed in paths:
-        vectors = [(points[b][0] - points[a][0], points[b][1] - points[a][1])
-                   for a, b in zip(path, path[1:])]
-        # Compare to the starting direction, not only neighbouring edges:
-        # a finely tessellated circle must never become one straight side.
-        for start, (dx, dy) in enumerate(vectors):
-            length = math.hypot(dx, dy)
-            if length < 1e-12:
-                continue
-            x, y = dx, dy
-            limit = len(vectors) if closed else len(vectors) - start
-            for offset in range(1, limit):
-                vx, vy = vectors[(start + offset) % len(vectors)]
-                size = math.hypot(vx, vy)
-                if size < 1e-12:
-                    continue
-                if (dx * vx + dy * vy) / (length * size) < cosine:
-                    break
-                x += vx
-                y += vy
-            span = math.hypot(x, y)
-            if span > best[0] + max(1e-10, diameter * 1e-6):
-                best = (span, x, y)
+    best = _straight_side(points, paths, max(1e-10, diameter * 1e-6))
     if diameter > 1e-12 and best[0] >= .55 * diameter:
         # Long side horizontal; choose the smaller rotation, avoiding a flip.
         angle = -math.atan2(best[2], best[1])
@@ -1091,6 +1105,13 @@ def _orient_shell_by_selected(mesh, shell, selected, border_pairs=None):
     ids = sorted(set(shell) & set(selected))
     points = mesh.points
     vectors = []
+    if len(ids) == len(shell):
+        # A whole shell follows its straightest long side: averaging every
+        # border edge let curved and slanted sides tilt the frame.
+        angle, center, mode = _shell_orientation(mesh, shell, points, border_pairs)
+        if mode == 'longest_side':
+            return _rotate_shell(points, shell, center,
+                                 (angle + math.pi*.25) % (math.pi*.5) - math.pi*.25)
     if len(ids) == 2:
         a, b = (points[i] for i in ids)
         vectors = [(b[0]-a[0], b[1]-a[1])]
@@ -1111,12 +1132,16 @@ def _orient_shell_by_selected(mesh, shell, selected, border_pairs=None):
     if angle is None:
         # Symmetric contours need the longest-side fallback before snapping
         # to the closest H or V axis.
-        angle, center, mode = _shell_orientation(mesh, shell, points)
+        angle, center, mode = _shell_orientation(mesh, shell, points, border_pairs)
         if mode != 'longest_side':
             return {}, 'unchanged'
         angle = (angle + math.pi*.25) % (math.pi*.5) - math.pi*.25
     else:
         center = tuple(math.fsum(points[i][axis] for i in shell)/len(shell) for axis in (0, 1))
+    return _rotate_shell(points, shell, center, angle)
+
+
+def _rotate_shell(points, shell, center, angle):
     if abs(angle) <= 1.e-10:
         return {}, 'unchanged'
     c, s = math.cos(angle), math.sin(angle)

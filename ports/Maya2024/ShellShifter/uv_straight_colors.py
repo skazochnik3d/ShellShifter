@@ -22,4 +22,5 @@ def completion_tint(rgba):
 def done_surface(checker):
     # Modulate2X multiplies the checker by twice the CPV color. Start from
     # neutral .5 so the green wash preserves its dark/light square contrast.
-    return completion_tint((.5, .5, .5, 1.)) if checker else DONE_COLOR
+    # Plain fills use the same muted wash; pure DONE_COLOR read as too loud.
+    return completion_tint(DISTORTION_NEUTRAL)

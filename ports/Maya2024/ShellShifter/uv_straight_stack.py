@@ -15,6 +15,10 @@ from uv_straight_shell_match import surface, rigid_match_steps
 
 STACK_GEOMETRY_TOLERANCE = .05
 STACK_UV_TOLERANCE = .05
+# A copy may differ at a few modelling-slip vertices; every edge away from
+# them must still meet STACK_GEOMETRY_TOLERANCE.
+STACK_OUTLIER_TOLERANCE = .35
+STACK_OUTLIER_VERTICES = 2
 
 
 @dataclass
@@ -308,6 +312,23 @@ def _similar_uvs(source, target, mapping):
     return bool(np.all(error <= STACK_UV_TOLERANCE * span))
 
 
+def _few_outliers(source, target, mapping):
+    """Accept edge-length mismatches only around at most two vertices."""
+    edges = np.asarray(list(target.edge_faces), dtype=np.int32)
+    near = np.linalg.norm(target.xyz[edges[:, 0]] - target.xyz[edges[:, 1]], axis=1)
+    far = np.linalg.norm(source.xyz[mapping[edges[:, 0]]] - source.xyz[mapping[edges[:, 1]]], axis=1)
+    bad = edges[np.abs(near - far) > STACK_GEOMETRY_TOLERANCE * np.maximum(near, far) + 1e-9]
+    outliers = 0
+    while len(bad):
+        if outliers == STACK_OUTLIER_VERTICES:
+            return False
+        vertex = Counter(bad.ravel().tolist()).most_common(1)[0][0]
+        bad = bad[(bad != vertex).all(axis=1)]
+        outliers += 1
+    # Small shells have no majority to outvote a deviating vertex.
+    return outliers * 20 <= len(target.uv_ids) and _similar_uvs(source, target, mapping)
+
+
 def _stack_match_steps(source, target):
     mapping = yield from match_steps(source, target)
     if mapping is not None:
@@ -316,8 +337,12 @@ def _stack_match_steps(source, target):
         return None
     # Near matches still need a complete topology mapping and similar 3D
     # face proportions. A matching silhouette by itself is insufficient.
+    mapping = yield from _topology_match_steps(
+        source, target, STACK_GEOMETRY_TOLERANCE, accept=_similar_uvs)
+    if mapping is not None:
+        return mapping
     return (yield from _topology_match_steps(
-        source, target, STACK_GEOMETRY_TOLERANCE, accept=_similar_uvs))
+        source, target, STACK_OUTLIER_TOLERANCE, accept=_few_outliers))
 
 
 def analyse_steps(records):

@@ -384,6 +384,12 @@ def publish(value, remember=True):
         del _undo[:-50]
         _redo.clear()
     cmds.optionVar(stringValue=(OPTION, json.dumps(value)))
+    try:
+        # optionVars reach userPrefs.mel only on a clean Maya exit; a crash or
+        # forced close would drop the edit, so write the prefs file now.
+        cmds.savePrefs(general=True)
+    except (AttributeError, RuntimeError):  # GUI-only command
+        pass
     _layout = value
     for client in tuple(_clients):
         if isValid(client):

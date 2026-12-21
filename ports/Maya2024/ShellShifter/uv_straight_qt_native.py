@@ -27,6 +27,7 @@ from uv_straight_move_overlaps import ORIGINAL_COLOR_OWNER
 # Mesh color sets add unrecorded history nodes; Undo of a modeling edit then
 # breaks the mesh. These colors are drawn by the VP2 layer instead.
 LIVE_LAYER_OWNERS = {ORIGINAL_COLOR_OWNER, 'texel_density', 'uv_groups'}
+ISOLATE_UNDO_NAME = 'ShellShifter: show live preview in Isolate Select'
 from uv_straight_pin_cache import PinMeshCache,explicit_uv_ids
 
 
@@ -754,6 +755,7 @@ class QtAnnotations(QtCore.QObject):
         self.viewport_helper = None
         self.viewport_helper_uuid = None
         self.viewport_ready = False
+        self.isolation_declined = set()
         self.scene_callbacks = []
         self.marked_groups = 0
         self.timer = QtCore.QTimer(self)
@@ -1021,6 +1023,43 @@ class QtAnnotations(QtCore.QObject):
             self.viewport_display_plugs[shape] = cached
         return cached
 
+    @staticmethod
+    def _drop_orphan_preview_sets(attr):
+        """Remove old preview color sets whose backup attribute was lost.
+
+        Boolean or Separate copies color sets to a new mesh but not the hidden
+        backup, so the mesh stays tinted and normal restore never sees it."""
+        found = []
+        it = om.MItDependencyNodes(om.MFn.kMesh)
+        while not it.isDone():
+            node = it.thisNode()
+            it.next()
+            if om.MFnDependencyNode(node).hasAttribute(attr):
+                continue
+            path = om.MDagPath.getAPathTo(node)
+            mesh = om.MFnMesh(path)
+            names = [n for n in mesh.getColorSetNames() if n.startswith('uvStraightPreview_')]
+            if names:
+                found.append((path.fullPathName(), names, mesh.currentColorSetName() in names))
+        if not found:
+            return
+        from uv_straight_native import _no_undo
+        with _no_undo():
+            for shape, names, tinted in found:
+                try:
+                    if not cmds.listConnections(shape + '.inMesh', source=True, destination=False):
+                        for name in names:  # With history this would add an unrecorded node.
+                            cmds.polyColorSet(shape, delete=True, colorSet=name)
+                    if tinted:
+                        # The original display state is lost; show the material again.
+                        cmds.setAttr(shape + '.displayColors', False)
+                        if (cmds.attributeQuery('uvStraightDoneFillBackup', node=shape, exists=True)
+                                and finished_visible()):
+                            import uv_straight as uv
+                            uv._done_fill(shape, True, keep_mark=True)
+                except (RuntimeError, ValueError, KeyError, TypeError):
+                    pass
+
     def _restore_viewport_colors(self, only=None):
         """Restore Maya mesh display state without any renderer callbacks."""
         attr = 'uvStraightViewportPreviewState'
@@ -1028,6 +1067,7 @@ class QtAnnotations(QtCore.QObject):
         if only is None:
             if self.viewport_recovery_pending:
                 shapes.update(cmds.ls('*.{}'.format(attr), objectsOnly=True, long=True) or [])
+                self._drop_orphan_preview_sets(attr)
                 self.viewport_recovery_pending = False
             shapes.update(self.viewport_color_shapes)
         if not shapes:
@@ -1167,10 +1207,24 @@ class QtAnnotations(QtCore.QObject):
                         owner = owner.rsplit('|', 1)[0]
                 isolated[panel] = allowed
                 if group and not cmds.sets(self.viewport_helper, isMember=group):
-                    from uv_straight_native import _no_undo
-                    with _no_undo():
-                        cmds.sets(self.viewport_helper, add=group)
+                    self._add_helper_to_isolation(panel, group)
         self.live_viewport_preview.set_panel_shapes(isolated)
+
+    def _add_helper_to_isolation(self, panel, group):
+        # Recorded, like Maya's isolateSelectAutoAddCallback. An unrecorded member
+        # corrupts the heap (0xc0000374) when Maya deletes an undone Isolate Select.
+        uuid = (cmds.ls(group, uuid=True) or [None])[0]
+        redo = cmds.undoInfo(query=True, redoName=True)
+        if redo == ISOLATE_UNDO_NAME:
+            self.isolation_declined.add(uuid)  # The user undid it; do not add it back.
+        # A new undo step would also erase the user's redo history.
+        if redo or uuid in self.isolation_declined or not cmds.undoInfo(query=True, state=True):
+            return
+        cmds.undoInfo(openChunk=True, chunkName=ISOLATE_UNDO_NAME)
+        try:
+            cmds.isolateSelect(panel, addDagObject=self.viewport_helper)
+        finally:
+            cmds.undoInfo(closeChunk=True)
 
     def _safe_publish_viewport(self):
         # A VP2 failure must not erase the independent UV-editor overlay.

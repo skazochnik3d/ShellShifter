@@ -29,7 +29,7 @@ def distortion_layer(items):
 BUCKETS = 64  # Up to this many colors, every color is its own mesh.
 
 
-def build_mesh(path, items):
+def build_mesh(path, items, edges=True):
     """items: (face list, rgba list)."""
     """One indexed triangle mesh; a vertex is split only where its normal or face color differs."""
     fn = om.MFnMesh(path)
@@ -90,7 +90,8 @@ def build_mesh(path, items):
                 parts[-1].rgba = tuple(palette[color])
     return SimpleNamespace(parts=parts, faces=faces, face_list=faces.tolist(), keep=keep, inverse=inverse.reshape(-1),
                            palette=palette if len(palette) <= BUCKETS else None,
-                           edges=polygon_edges(fn, polygon_sizes, polygon_vertices, face_color >= 0, points, extent))
+                           edges=polygon_edges(fn, polygon_sizes, polygon_vertices, face_color >= 0, points, extent)
+                           if edges else None)
 
 
 def polygon_edges(fn, polygon_sizes, polygon_vertices, colored, points, extent):
@@ -145,6 +146,12 @@ class LiveViewportPreview:
         self.source = None
         self.face_payload = None
         self.distortion_cache = {}
+        self.wire = True       # mesh lines over the colors; Distortion shows none
+
+    def _wire(self, wire):
+        if wire != self.wire:
+            self.wire = wire
+            self.dirty.update(self.groups)  # rebuild with or without the lines
 
     def _dirty_face_geometry(self, node, plug, shape):
         if plug.partialName(useLongNames=True).startswith(('outMesh', 'inMesh', 'pnts', 'visibility')):
@@ -155,6 +162,7 @@ class LiveViewportPreview:
 
     def set_faces(self, payload):
         """Draw (shape, face, rgba) colors without changing any scene attribute."""
+        self._wire(True)
         if payload is self.face_payload and not self.dirty:
             return self.show(None)
         self.face_payload = payload
@@ -172,6 +180,7 @@ class LiveViewportPreview:
 
     def set_distortion(self, colors_by_shape, shapes):
         """Distortion CPV payload per shape; conversions are cached per source list."""
+        self._wire(False)
         by_shape = {}
         for shape in shapes:
             source = colors_by_shape.get(shape)
@@ -224,7 +233,7 @@ class LiveViewportPreview:
                     continue
             self.dirty.discard(shape)
             try:
-                drawn = build_mesh(path, items) if visible and items[0] else None
+                drawn = build_mesh(path, items, self.wire) if visible and items[0] else None
             except RuntimeError:
                 drawn = None
             self.groups[shape] = (items, drawn)
