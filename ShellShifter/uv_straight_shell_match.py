@@ -69,7 +69,7 @@ def point_mapping(source,target,source_labels,target_labels,tolerance):
     return np.asarray(mapping,dtype=np.int32)
 
 
-def rigid_match_steps(source,target,tolerance):
+def rigid_match_steps(source,target,tolerance,rank=None):
     """Fit full 3D point clouds, allowing reflection and uniform scaling.
 
     Existing face propagation handles bent isometric surfaces. This fallback
@@ -105,12 +105,13 @@ def rigid_match_steps(source,target,tolerance):
                 for sign in (-1,1):yield a@basis,b@np.column_stack((bx,by,bz*sign))
                 attempts+=1
                 if attempts>=128:return
-    best=None;merit=float('inf')
+    best=None;merit=None
     for index,(pa,pb) in enumerate(frames()):
         if index==8 and best is not None:return best
         yield None
         mapping=point_mapping(pa,pb,la,lb,eps)
         if mapping is None or not same_surface(source.faces,target.faces,mapping,source.uv):continue
-        score=float(np.sum((source.normalized_uv[mapping]-target.normalized_uv)**2))
-        if score<merit:best,merit=mapping,score
+        score=(float(np.sum((source.normalized_uv[mapping]-target.normalized_uv)**2)) if rank is None
+               else rank(source,target,mapping))
+        if merit is None or score<merit:best,merit=mapping,score
     return best

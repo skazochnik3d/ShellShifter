@@ -2217,6 +2217,8 @@ def _build_window(popup):
         for owner in (materials,getattr(materials,'textures',None)):
             status=getattr(owner,'status',None)
             if status is not None:status.setText('');status.hide()
+        status=getattr(window,'packing_controls',{}).get('status')
+        if status is not None:status.setText('');status.hide()
     window.clear_menu_messages=clear_menu_messages
     def select_category(key):
         key=legacy_categories.get(key,key)  # Existing shortcuts/preferences.
@@ -2282,7 +2284,7 @@ def _build_window(popup):
         return card, content
 
     done_group, layout = unwrap_card("Done UVs", 'unwrapDoneGroup')
-    from uv_straight_actions import register_button
+    from uv_straight_actions import register_button, remember
     window.shortcut_actions = {}
     def label(text):
         item = QtWidgets.QLabel(text)
@@ -2293,6 +2295,10 @@ def _build_window(popup):
         target = layout if target is None else target
         item = (ActionButton(text, BUTTONS[text], dark=bool(color))
                 if text in BUTTONS and not compact else QtWidgets.QPushButton(text))
+        action = register_button(window, text, callback)
+        def perform():
+            uv._run(callback)
+            remember(action)
         def invoke():
             # Let Qt finish button delivery before Maya replaces UV/DG data.
             # Native Unfold may pump paint events while it is solving.
@@ -2301,10 +2307,9 @@ def _build_window(popup):
             # Let a quick tap paint its compression before a Maya command can
             # occupy the UI thread. Held clicks have already shown that frame.
             delay = 44 if feedback is not None and feedback.tapping() else 0
-            after_menu_interaction(partial(uv._run, callback), palette=window if popup else None,
+            after_menu_interaction(perform, palette=window if popup else None,
                                    delay=delay)
         item.clicked.connect(invoke)
-        register_button(window, text, callback)
         if color:
             item.setStyleSheet(item.styleSheet() + 'QPushButton { background: ' + color + '; color: #111820; font-weight: bold; }')
         target.addWidget(item)
@@ -2448,7 +2453,7 @@ def _build_window(popup):
     unwrap_button.setToolTip(
         'Preserve existing UV seams, cut selected and hard edges, Unfold without pins, then Orient Shells and pack.\nH/V pins are not assigned automatically. Existing pins are removed.')
     unfold_button = button('Unfold', uv.unfold, unwrap_rows[1])
-    unfold_button.setToolTip('Unfold the selection. Shift + wheel pins make Unfold affect the entire shell.')
+    unfold_button.setToolTip('Unfold the selection. Right after Shift + wheel pins, Unfold affects the entire shell.')
     unwrap_rows[1].insertWidget(0,unfold_button)
     cut_button = button('Cut', uv.cut_edges, unwrap_rows[1])
     cut_button.setToolTip('Cut UVs along the selected edges. UVs stay in place, H/V pins are kept.')
@@ -2460,13 +2465,13 @@ def _build_window(popup):
     relax_button=button('Relax', uv.relax, relax_row,compact=True)
     from uv_straight_icons import icon as vector_icon
     relax_button.setIcon(vector_icon('relax'));relax_button.setIconSize(QtCore.QSize(18,18))
-    relax_button.setToolTip('Reduce distortion in the selection. Shift + wheel pins make Relax affect the entire shell.')
+    relax_button.setToolTip('Reduce distortion in the selection. Right after Shift + wheel pins, Relax affects the entire shell.')
     window.relax_axis_buttons={}
     for axis in ('H','V'):
         axis_button=button('Relax '+axis,partial(uv.relax_axis,axis),relax_row,compact=True)
         axis_button.setText(axis);axis_button.setObjectName('relaxAxis'+axis);axis_button.setFixedWidth(23)
         axis_button.setToolTip('Relax selected UVs only along '+('U (horizontal)' if axis=='H' else 'V (vertical)')+
-                              '. The other coordinate stays fixed. Shift + wheel pins process the entire affected shell; otherwise only selected UVs change.')
+                              '. The other coordinate stays fixed. Right after Shift + wheel pins, the entire shell changes; otherwise only selected UVs do.')
         window.relax_axis_buttons[axis]=axis_button
     relax_row.setStretch(0,1)
     for index in range(relax_row.count()):
@@ -3068,6 +3073,7 @@ def _build_window(popup):
         small_shell_button.style().polish(small_shell_button)
         small_shell_button.setToolTip(
             'Scale each selected small/thin shell up by the smallest factor that brings it to the threshold. '
+            'Pack UVs keeps that size. '
             'Changing the selection, Min feature size or Map Size returns Find.' if selection else
             'Select whole shells whose overall dimension or local polygon-strip width is below the threshold.')
         ui_language.refresh_hover(small_shell_button)
@@ -3391,11 +3397,14 @@ def _build_window(popup):
         arrow.setToolTip('Move all selected UV shells {} by Step.'.format(
             {'up': 'up', 'down': 'down', 'left': 'left', 'right': 'right'}[direction]))
         arrow.setProperty('moveDirection', direction)
-        def invoke_move(checked=False, unit=unit, arrow=arrow):
+        def perform_move(unit=unit, direction=direction):
+            uv._run(partial(move_selected, unit))
+            remember('move_' + direction)
+        def invoke_move(checked=False, perform_move=perform_move, arrow=arrow):
             from uv_straight_menu import after_menu_interaction
             feedback = arrow.display_feedback
             delay = 44 if feedback.tapping() else 0
-            after_menu_interaction(partial(uv._run, partial(move_selected, unit)),
+            after_menu_interaction(perform_move,
                                    palette=window if popup else None, delay=delay)
         arrow.clicked.connect(invoke_move)
         window.shortcut_actions['move_' + direction] = partial(move_selected, unit)
@@ -3419,13 +3428,13 @@ def _build_window(popup):
             count, '' if count == 1 else 's', u, v))
     def pick_selection_tile():
         import uv_straight_pack_target as target
-        shapes = overlaps._selected_mesh_shapes()
+        shapes = overlaps._uv_editor_shapes()
         tile_button.setChecked(False)
         target.choose_tile(lambda u, v: uv._run(lambda: select_overlap_tile(u, v, shapes)))
     tile_button = QtWidgets.QPushButton('Select in Tile')
     tile_button.setObjectName('overlapSelectTile')
     tile_button.setCheckable(True)
-    tile_button.setToolTip('Select whole visible shells inside a UV tile on the selected meshes or group.')
+    tile_button.setToolTip('Select whole visible shells inside a UV tile on the meshes shown in the UV Editor.')
     selection_actions.addWidget(tile_button, 1)
     selection_actions.setStretch(0, 1)
     analyse_button.setStyleSheet('QPushButton { padding: 0 3px; min-height: 26px; max-height: 26px; }')
@@ -3448,7 +3457,7 @@ def _build_window(popup):
     tiles_layout.addLayout(presets)
     for number, u, v in ((1001, 0, 0), (1002, 1, 0), (1011, 0, 1)):
         def select_preset(u=u, v=v):
-            select_overlap_tile(u, v, overlaps._selected_mesh_shapes())
+            select_overlap_tile(u, v, overlaps._uv_editor_shapes())
         tile_preset = button(str(number), select_preset, presets, compact=True)
         tile_preset.setObjectName('overlapTile' + str(number))
         tile_preset.setFixedHeight(23)
@@ -3563,6 +3572,19 @@ def _build_window(popup):
         'material_refresh': partial(section_action, 'materials', window.materials.refresh_button.click),
         'check_updates': window.updates.button.click,
     })
+    # Controls built outside button() reach Maya's Repeat Last history here.
+    for action, control in {
+            'stack_shells': window.stack_shells.button, 'match_uvs': window.match_uvs.button,
+            'bad_overlaps': window.error_checks.button, 'uv_cleanup': window.uv_sets.button,
+            'pin_axis_h': window.pin_axis_buttons['H'], 'pin_axis_v': window.pin_axis_buttons['V'],
+            'pick_axes_auto': window.pin_auto_axes_button, 'show_pins': native_toggle,
+            'wireframe': wireframe_toggle, 'distortion': distortion_toggle,
+            'scene_colors': finished_toggle, 'original_color': show_original_color,
+            'transfer_connect': window.texture_transfer.button,
+            'material_assign': textures.import_button, 'material_clear': textures.clear_button,
+            'material_view': textures.view_button,
+            'material_refresh': window.materials.refresh_button}.items():
+        control.clicked.connect(lambda checked=False, action=action: remember(action))
     keymaps_section = window.sections['settings']
     keymaps_section.setStyleSheet(DISPLAY_STYLE + DISPLAY_MENU_STYLE)
     keymaps.build_ui(keymaps_section.content, window)

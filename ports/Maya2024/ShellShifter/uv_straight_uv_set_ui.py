@@ -20,7 +20,7 @@ class UVSetController(QtCore.QObject):
         self.callbacks = []
         self.report = ()
         self.tags = KeepSetTags(window)
-        self.tags.setToolTip('The first tag is the target UV set for cleanup. Additional tags protect existing UV sets without changing their UVs. Distortion threshold is fixed at 5%.')
+        self.tags.setToolTip('The first tag is the target UV set for cleanup. Additional tags protect existing UV sets without changing their UVs. Shells with up to 5% distortion are preferred. The others come from the set with the best layout.')
         self.tags.changed.connect(self.settings_changed)
         self.button_text = button_text
         self.button = ActionButton(button_text, 'cleanup')

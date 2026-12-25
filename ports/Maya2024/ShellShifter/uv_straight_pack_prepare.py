@@ -15,23 +15,19 @@ class NumericWorkerError(RuntimeError):
     pass
 
 
-def density_scale(mapped,norms,target_ids,normalize_density,strict):
-    """UV scale of one packing group; raises when its fixed members need different densities."""
+def density_scale(mapped,norms,target_ids,normalize_density):
+    """One UV scale for all members of a packing group: a stack gets its target density as a whole.
+    Raises when members of different Texel Groups cannot share a scale."""
     requested=[(area,i) for i,area in enumerate(mapped) if normalize_density and target_ids[i] is not None]
     targets=defaultdict(list)
     for area,i in requested:targets[target_ids[i]].append((area,i))
-    if strict and requested:
-        scale = norms[requested[0][1]]
-        if any(not math.isclose(norms[i], scale, rel_tol=1e-7) for _, i in requested):
-            raise ValueError('Keep Texel Groups: a fixed Shell Group or UV stack has incompatible texel densities.')
-    if not strict and len(targets)>1:
+    if len(targets)>1:
         values=[math.sqrt(sum(area*norms[i]**2 for area,i in group)/sum(area for area,i in group))
                 for group in targets.values()]
         if not math.isclose(min(values),max(values),rel_tol=1e-4,abs_tol=1e-10):
             raise ValueError('A fixed Shell Group or UV stack has incompatible Texel Group targets. Match its relative densities first, or use R and separate the overlaps.')
     weights=requested or list(zip(mapped,range(len(mapped))))
-    return scale if strict and requested else math.sqrt(
-        sum(area * norms[i]**2 for area, i in weights) / sum(area for area, i in weights))
+    return math.sqrt(sum(area * norms[i]**2 for area, i in weights) / sum(area for area, i in weights))
 
 
 def group_geometry(item):
@@ -41,13 +37,12 @@ def group_geometry(item):
 
 
 def _group_geometry_loop(item):
-    sources,norms,target_ids,normalize_density,*options=item
-    strict = bool(options and options[0])
+    sources,norms,target_ids,normalize_density=item
     def triangle_area(t):
         a,b,c=t
         return abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]))*.5
     mapped=[sum(triangle_area(t) for t in source) for source in sources]
-    normalize=density_scale(mapped,norms,target_ids,normalize_density,strict)
+    normalize=density_scale(mapped,norms,target_ids,normalize_density)
     points=[point for source in sources for tri in source for point in tri]
     minimum=tuple(min(point[axis] for point in points) for axis in (0,1))
     bounds=tuple((max(point[axis] for point in points)-minimum[axis])*normalize for axis in (0,1))
@@ -68,14 +63,13 @@ def _group_geometry_loop(item):
 
 
 def _group_geometry_arrays(item):
-    sources,norms,target_ids,normalize_density,*options=item
-    strict = bool(options and options[0])
+    sources,norms,target_ids,normalize_density=item
     arrays=[np.asarray(source,dtype=np.float64).reshape(-1,3,2) for source in sources]
     def area_sum(t):
         a,b,c=t[:,0],t[:,1],t[:,2]
         return float(np.sum(np.abs((b[:,0]-a[:,0])*(c[:,1]-a[:,1])-(b[:,1]-a[:,1])*(c[:,0]-a[:,0]))*.5))
     mapped=[area_sum(t) for t in arrays]
-    normalize=density_scale(mapped,norms,target_ids,normalize_density,strict)
+    normalize=density_scale(mapped,norms,target_ids,normalize_density)
     every=np.concatenate(arrays)
     low,high=every.reshape(-1,2).min(axis=0),every.reshape(-1,2).max(axis=0)
     minimum=(float(low[0]),float(low[1]))

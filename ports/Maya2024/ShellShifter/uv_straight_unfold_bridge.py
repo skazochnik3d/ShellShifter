@@ -23,22 +23,15 @@ def batches(mesh,ids,limit=384):
     if batch:yield batch
 
 
-def relax(mesh,ids,iterations,fixed=None):
-    import uv_straight as uv
-    from uv_straight_solver import write_batch
-    ids=set(ids);started=time.perf_counter();coordinates=mesh.fn.getUVs(mesh.uv_set)
+def _on_copies(mesh,ids,coordinates,solve,pins=None):
+    """Run solve(scratch) on copies of complete islands and return their UVs."""
+    pins=pins or {}
     points=mesh.fn.getPoints();faces=defaultdict(list)
     for uvs,vertices in zip(mesh.faces,mesh.face_vertices):
         if uvs and uvs[0] in ids:
             if not set(uvs)<=ids:raise ValueError('Unfold bridge requires complete UV islands.')
             faces[mesh.shell_ids[uvs[0]]].append((uvs,vertices))
-    weights=cmds.polyPinUV(mesh.components(ids),query=True,value=True) or []
-    pins={i:w for i,w in zip(sorted(ids),weights) if w>0}
-    fixed={} if fixed is None else {i:tuple(p) for i,p in fixed.items() if i in ids}
-    # Temporary pins live on scratch copies only; source pin weights stay intact.
-    pins.update({i:1. for i in fixed})
     result={};count=0
-    # Restore recording before the source UV commit, including on exceptions.
     recording=cmds.undoInfo(query=True,state=True)
     cmds.undoInfo(stateWithoutFlush=False)
     try:
@@ -57,10 +50,8 @@ def relax(mesh,ids,iterations,fixed=None):
                 fn=om.MFnMesh();fn.create([points[i] for i in vertices],counts,
                     [vertex_index[i] for _,face in selected for i in face],parent=parent_object)
                 uv_set=fn.currentUVSetName()
-                # The scratch set's name is independent; copy coordinates from
-                # the captured source set without switching the source's set.
-                fn.setUVs([fixed[i][0] if i in fixed else coordinates[0][i] for i in uv_ids],
-                          [fixed[i][1] if i in fixed else coordinates[1][i] for i in uv_ids],uv_set)
+                # The scratch set's name is independent of the source's set.
+                fn.setUVs([coordinates[i][0] for i in uv_ids],[coordinates[i][1] for i in uv_ids],uv_set)
                 fn.assignUVs(counts,[uv_index[i] for uvs,_ in selected for i in uvs],uv_set)
                 name=fn.fullPathName()
                 components=lambda values:['{}.map[{}]'.format(name,i) for i in sorted(values)]
@@ -69,17 +60,45 @@ def relax(mesh,ids,iterations,fixed=None):
                     if i in pins:by_weight[pins[i]].append(uv_index[i])
                 for weight,pinned in by_weight.items():cmds.polyPinUV(components(pinned),operation=0,value=weight,uvSetName=uv_set)
                 scratch=SimpleNamespace(name=name,path=fn.getPath(),fn=fn,uv_set=uv_set,components=components)
-                scratch_fixed={uv_index[i] for i in uv_ids if i in fixed}
-                if scratch_fixed:
-                    uv._maya_relax_bridge(scratch,set(range(len(uv_ids)))-scratch_fixed,{},iterations,
-                                          pin_unselected=True)
-                else:uv._maya_relax_bridge(scratch,set(range(len(uv_ids))),{},iterations)
+                scratch.index=uv_index
+                solve(scratch)
                 u,v=fn.getUVs(uv_set)
-                result.update({i:fixed[i] if i in fixed else (u[n],v[n]) for n,i in enumerate(uv_ids)})
+                result.update({i:(u[n],v[n]) for n,i in enumerate(uv_ids)})
                 count+=1
             finally:
                 if parent is not None and cmds.objExists(parent):cmds.delete(parent)
     finally:cmds.undoInfo(stateWithoutFlush=recording)
+    return result,count
+
+
+def separate(mesh,start,loose=None):
+    """Resolve self-overlaps of valid UV disks, or folds among their loose UVs, with Maya's Unfold3D on scratch copies."""
+    import uv_straight as uv
+    uv._ensure_unfold3d()
+    def solve(scratch):
+        cmds.u3dUnfold(scratch.components(n for i,n in scratch.index.items() if loose is None or i in loose),
+                       ite=5,p=0,bi=1,tf=1,ms=1024,rs=0)
+    return _on_copies(mesh,set(start),start,solve)[0]
+
+
+def relax(mesh,ids,iterations,fixed=None):
+    import uv_straight as uv
+    from uv_straight_solver import write_batch
+    ids=set(ids);started=time.perf_counter()
+    fixed={} if fixed is None else {i:tuple(p) for i,p in fixed.items() if i in ids}
+    u,v=mesh.fn.getUVs(mesh.uv_set)
+    coordinates={i:fixed.get(i,(u[i],v[i])) for i in ids}
+    weights=cmds.polyPinUV(mesh.components(ids),query=True,value=True) or []
+    pins={i:w for i,w in zip(sorted(ids),weights) if w>0}
+    # Temporary pins live on scratch copies only; source pin weights stay intact.
+    pins.update({i:1. for i in fixed})
+    def solve(scratch):
+        held={n for i,n in scratch.index.items() if i in fixed}
+        free=set(scratch.index.values())-held
+        if held:uv._maya_relax_bridge(scratch,free,{},iterations,pin_unselected=True)
+        else:uv._maya_relax_bridge(scratch,free,{},iterations)
+    result,count=_on_copies(mesh,ids,coordinates,solve,pins)
+    result.update(fixed)
     # If a batch failed, no coordinates from previous batches reached the mesh.
     write_batch([(mesh,result)])
     return dict(batches=count,uvs=len(result),seconds=time.perf_counter()-started)

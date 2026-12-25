@@ -18,11 +18,12 @@ def _snapshot(path):
         triples.append(tuple(tuple(lookup[tri_vertices[offset+i+k]] for k in range(3))
                              for i in range(0,count*3,3)))
         offset+=count*3
+    from uv_straight_groups import uv_shells
     return dict(name=path.fullPathName(),path=om.MDagPath(path),handle=om.MObjectHandle(fn.object()),
                 uv_set=uv_set,values=np.asarray([u,v],dtype=float).T,
                 counts=tuple(counts),assigned=tuple(assigned),faces=tuple(faces),triples=tuple(triples),
                 xyz=np.asarray([(p.x,p.y,p.z) for p in fn.getPoints(om.MSpace.kWorld)]),
-                owners=tuple(fn.getUvShellsIds(uv_set)[1]))
+                owners=tuple(uv_shells(fn,uv_set)[1]))
 
 
 def prepare():
@@ -77,7 +78,11 @@ def _same_index_positions(source,target):
     if min(na,nb)<1e-15:return False
     a=a/na;b=b/nb
     u,_,v=np.linalg.svd(a.T@b)
-    return float(np.linalg.norm(a@(u@v)-b,axis=1).max())<=1e-4/max(1.,np.sqrt(len(a)))
+    # Identical polygons already fix the correspondence, so copies may differ
+    # by small vertex offsets; otherwise only positions identify the vertices.
+    from uv_straight_stack import STACK_GEOMETRY_TOLERANCE
+    tolerance=STACK_GEOMETRY_TOLERANCE if source['faces']==target['faces'] else 1e-4
+    return float(np.linalg.norm(a@(u@v)-b,axis=1).max())<=tolerance/max(1.,np.sqrt(len(a)))
 
 
 def _output(source,target,mapping):

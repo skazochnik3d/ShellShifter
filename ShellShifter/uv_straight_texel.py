@@ -243,7 +243,7 @@ def set_density(target, resolution=2048):
     shells = selected_shells(resolution)
     if not shells:
         raise ValueError('Select one or more UV shells.')
-    plans = []
+    plans = {}
     for shell in shells:
         scale = target/shell.density
         points = [shell.mesh.points[index] for index in shell.uv_ids]
@@ -252,9 +252,9 @@ def set_density(target, resolution=2048):
         positions = {index: (center[0]+(shell.mesh.points[index][0]-center[0])*scale,
                              center[1]+(shell.mesh.points[index][1]-center[1])*scale)
                      for index in shell.uv_ids}
-        plans.append((shell.mesh, positions))
+        plans.setdefault(shell.mesh, {}).update(positions)
     with uv._undo('ShellShifter Set Texel Density'):
-        for mesh, positions in plans:
+        for mesh, positions in plans.items():
             mesh.write(positions)
     return len(shells)
 

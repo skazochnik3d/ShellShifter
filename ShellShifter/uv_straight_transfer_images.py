@@ -19,8 +19,11 @@ from uv_straight_transfer_udim import discover_udim_paths
 def image_bit_depth(path, *, allow_tiff_alpha=False):
     """Inspect storage precision before a decoder can reduce it to bytes."""
     path=Path(path);extension=path.suffix.lower()
+    if extension == '.psd':
+        with path.open('rb') as stream:
+            return _psd_header(stream)[-1]
     if extension not in ('.png','.tga','.tif','.tiff','.jpg','.jpeg'):
-        raise ValueError('Supported formats: 8/16-bit PNG/TIFF, TGA and JPEG: '+str(path))
+        raise ValueError('Supported formats: 8/16-bit PNG/TIFF/PSD, TGA and JPEG: '+str(path))
     if extension=='.png':
         with path.open('rb') as stream:header=stream.read(26)
         if len(header)!=26 or header[:8]!=b'\x89PNG\r\n\x1a\n':raise ValueError('Invalid PNG: '+str(path))
@@ -186,3 +189,106 @@ class MImageBackend:
             except Exception:
                 pass
         return str(destination)
+
+def _psd_header(stream):
+    header = stream.read(26)
+    if len(header) != 26:
+        raise ValueError('Truncated PSD header')
+    magic, version, channels, height, width, depth, mode = struct.unpack('>4sH6xHIIHH', header)
+    if (magic != b'8BPS' or version != 1 or mode not in (1, 3) or depth not in (8, 16)
+            or not 1 <= width <= 30000 or not 1 <= height <= 30000
+            or not (3 if mode == 3 else 1) <= channels <= 56):
+        raise ValueError('Expected an 8/16-bit RGB or grayscale PSD with a merged image')
+    return channels, height, width, mode, depth
+
+
+def _unpack_row(data, size):
+    row = bytearray()
+    i = 0
+    while i < len(data):
+        tag = data[i]
+        i += 1
+        if tag < 128:
+            if i + tag + 1 > len(data):
+                raise ValueError('Truncated PSD literal')
+            row.extend(data[i:i+tag+1])
+            i += tag + 1
+        elif tag > 128:
+            if i >= len(data):
+                raise ValueError('Truncated PSD run')
+            row.extend(data[i:i+1] * (257-tag))
+            i += 1
+        if len(row) > size:
+            raise ValueError('Invalid PSD row length')
+    if len(row) != size:
+        raise ValueError('Incomplete PSD row')
+    return row
+
+
+def read_psd(path):
+    import zlib
+    with open(path, 'rb') as stream:
+        channels, h, w, mode, depth = _psd_header(stream)
+        def number(n):
+            data = stream.read(n)
+            if len(data) != n:
+                raise ValueError('Missing PSD composite. Save with Maximize Compatibility enabled.')
+            return int.from_bytes(data, 'big')
+        for _ in range(3):
+            stream.seek(number(4), 1)
+        compression = number(2)
+        stride = w * (depth // 8)
+        dtype = '>u2' if depth == 16 else 'u1'
+        count = min(channels, 4 if mode == 3 else 2)
+        if compression == 1:
+            lengths = np.frombuffer(stream.read(channels*h*2), dtype='>u2')
+            if len(lengths) != channels*h:
+                raise ValueError('Missing PSD RLE table')
+        elif compression in (2, 3):
+            import io
+            decoder = zlib.decompressobj()
+            size = stride*h*channels
+            data = decoder.decompress(stream.read(), size+1)
+            if len(data) != size or not decoder.eof:
+                raise ValueError('Invalid PSD ZIP data')
+            stream = io.BytesIO(data)
+        elif compression != 0:
+            raise ValueError('Unsupported PSD compression')
+        rgba = np.ones((h, w, 4), dtype=np.float32)
+        for channel in range(count):
+            if compression == 1:
+                raw = bytearray()
+                for length in lengths[channel*h:(channel+1)*h]:
+                    raw.extend(_unpack_row(stream.read(int(length)), stride))
+            else:
+                raw = stream.read(h*stride)
+            if len(raw) != h*stride:
+                raise ValueError('Missing PSD composite. Save with Maximize Compatibility enabled.')
+            plane = np.frombuffer(raw, dtype=dtype).reshape(h, w)
+            if compression == 3:
+                plane = np.cumsum(plane, axis=1, dtype=np.uint16 if depth == 16 else np.uint8)
+            rgba[..., 3 if mode == 1 and channel else channel] = plane.astype(np.float32)/((1 << depth)-1)
+        if mode == 1:
+            rgba[..., 1:3] = rgba[..., :1]
+        return rgba
+
+
+def write_psd(path, pixels, depth):
+    h, w, channels = pixels.shape
+    if not (1 <= w <= 30000 and 1 <= h <= 30000 and channels in (2, 3, 4)):
+        raise ValueError('PSD output requires RGB/RGBA or RG and dimensions up to 30000')
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=str(destination.parent), suffix='.psd')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(struct.pack('>4sH6xHIIHHIIIH', b'8BPS', 1, max(3, channels), h, w, depth, 3, 0, 0, 0, 0))
+            for i in range(max(3, channels)):
+                plane = pixels[..., i] if i < channels else np.zeros((h,w), np.float32)
+                values = np.rint(np.clip(plane, 0, 1)*((1 << depth)-1))
+                stream.write(values.astype('>u2' if depth == 16 else 'u1').tobytes())
+        os.replace(temp, destination)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+    return str(destination)

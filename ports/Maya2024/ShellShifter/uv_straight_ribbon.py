@@ -137,6 +137,19 @@ def _harmonic(graph, boundary, shell):
     return result
 
 
+def _distortion(geometry, points):
+    """RMS log stretch and worst anisotropy of UV triangles against the surface."""
+    p = (points[:, 1]-points[:, 0])*geometry.inv_length[:, None]
+    q = ((points[:, 2]-points[:, 0])-p*geometry.x[:, None])*geometry.inv_y[:, None]
+    valid = geometry.valid
+    scales = np.linalg.svd(np.stack((p[valid], q[valid]), axis=2), compute_uv=False)
+    weights = geometry.area[valid]/geometry.area[valid].sum()
+    density = math.sqrt(float(np.sum(weights*np.prod(scales, axis=1))))
+    deviations = np.log(np.maximum(scales, 1e-20)/max(density, 1e-20))
+    return (float(np.sqrt(np.sum(weights[:, None]*deviations**2)*.5)),
+            float(np.max(scales[:, 0]/np.maximum(scales[:, 1], 1e-20))))
+
+
 def unfold_ribbons(mesh, shells):
     """Run the existing constrained Unfold only on newly marked ribbons.
 
@@ -161,16 +174,7 @@ def unfold_ribbons(mesh, shells):
         def measures(positions):
             points = np.asarray([positions[int(i)] for tri in triangles for i in tri]).reshape(-1, 3, 2)
             area2 = _cross2d(points[:, 1]-points[:, 0], points[:, 2]-points[:, 0])
-            p = (points[:, 1]-points[:, 0])*geometry.inv_length[:, None]
-            q = ((points[:, 2]-points[:, 0])-p*geometry.x[:, None])*geometry.inv_y[:, None]
-            valid = geometry.valid
-            scales = np.linalg.svd(np.stack((p[valid], q[valid]), axis=2), compute_uv=False)
-            weights = geometry.area[valid]/geometry.area[valid].sum()
-            density = math.sqrt(float(np.sum(weights*np.prod(scales, axis=1))))
-            deviations = np.log(np.maximum(scales, 1e-20)/max(density, 1e-20))
-            distortion = float(np.sqrt(np.sum(weights[:, None]*deviations**2)*.5))
-            anisotropy = float(np.max(scales[:, 0]/np.maximum(scales[:, 1], 1e-20)))
-            return float(np.sum(np.abs(area2)))*.5, area2, distortion, anisotropy
+            return (float(np.sum(np.abs(area2)))*.5, area2, *_distortion(geometry, points))
         area, signs, best_error, maximum = measures(seed)
         best = seed
         # The surface pass uses the actual triangulation and world-space
@@ -299,6 +303,8 @@ class RibbonAnalyzer:
             score = min(lengths)/(sum(widths)*.5)*min(lengths)/max(lengths)
             candidates.append((score, rail1, rail2, cap1, cap2, lengths, widths))
         single_sides = []
+        straight = []
+        geometry = VectorGeometry(rows, self.world)
         for _, rail1, rail2, cap1, cap2, lengths, widths in sorted(candidates, reverse=True)[:24]:
             if _parallel_fraction(rail1, rail2, point) < .65:
                 continue
@@ -338,6 +344,11 @@ class RibbonAnalyzer:
             direction = 1. if areas.sum() > 0. else -1.
             if not np.isfinite(target).all() or np.any(areas*direction <= floor):
                 continue
+            # Judge caps by the surface they distort: an end triangle has two
+            # border edges, and the shorter one is not always the cap.
+            error = (_distortion(geometry, np.asarray(
+                [positions[int(i)] for tri in geometry.tri_uvs for i in tri]).reshape(-1, 3, 2))[0]
+                if strip else 0.)
             if direction != winding:
                 positions = {i: (p[0], -p[1]) for i, p in positions.items()}
             if axis == 'V':
@@ -347,7 +358,11 @@ class RibbonAnalyzer:
             positions = {i: tuple(p[k]+old_center[k]-new_center[k] for k in (0, 1))
                          for i, p in positions.items()}
             guides = [dict(axis=axis, ids=rail, mode='edge') for rail in (rail1, rail2)]
-            return positions, guides
+            if not strip:
+                return positions, guides
+            straight.append((error, positions, guides))
+        if straight:
+            return min(straight, key=lambda item: item[0])[1:]
         # A stepped width can put three corners of a physical triangle on one
         # border. Flattening both borders would collapse that triangle. In that
         # case straighten one reliable long side and transport the rest with

@@ -262,7 +262,44 @@ def _propagate(source,target,seed,target_face,target_order,tolerance):
     return np.asarray([inverse[i] for i in range(len(target.uv_ids))],dtype=np.int32)
 
 
-def _topology_match_steps(source,target,tolerance=1e-4,accept=None):
+def _uv_directions(shell,uv):
+    """Unit scene directions of U and V, zero around a full tube, and its signed UV area."""
+    a=np.concatenate([np.asarray(face) for face in shell.faces])
+    b=np.concatenate([np.roll(face,-1) for face in shell.faces])
+    uv=uv-uv.mean(axis=0);xyz=shell.xyz-shell.xyz.mean(axis=0)
+    # Boundary integrals: the same for any triangulation.
+    middle,step=(xyz[a]+xyz[b])*.5,uv[b]-uv[a]
+    area=float(np.sum((uv[a,0]+uv[b,0])*.5*step[:,1]))
+    axes=np.stack((middle.T@step[:,1],-(middle.T@step[:,0])))*math.copysign(1.,area)
+    size=np.linalg.norm(axes,axis=1);keep=size>.1*max(float(size.max()),1e-15)
+    axes[keep]/=size[keep,None];axes[~keep]=0
+    return axes,area
+
+
+def _direction_rank(score,mirrored,merit):
+    """Lower is better: not upside down in the scene, not mirrored, then closest."""
+    return score<-.05,mirrored,-round(score,1),merit
+
+
+def _mapping_rank(source,target,mapping):
+    uv=source.uv[mapping];span=uv-uv.mean(axis=0)
+    a,area=_uv_directions(source,source.uv);b,other=_uv_directions(target,uv)
+    span=span/max(float(np.linalg.norm(span)),1e-15)
+    return _direction_rank(float(np.sum(a*b)),area*other<0,float(np.sum((span-target.normalized_uv)**2)))
+
+
+def _scene_order(source,target,first,candidates):
+    """Predict each candidate's rank from the rigid motion of its seed face."""
+    a,b=(shell.xyz-shell.xyz.mean(axis=0) for shell in (source,target))
+    axes,_=_uv_directions(source,source.uv)
+    u,_,v=np.linalg.svd(a[list(first)].T@b[np.asarray([order for _,_,order,_ in candidates])])
+    scores=np.einsum('ij,njk,ik->n',axes,u@v,axes)
+    ranks=[_direction_rank(float(score),direction<0,merit)
+           for score,(merit,_,_,direction) in zip(scores,candidates)]
+    return [candidates[i] for i in sorted(range(len(candidates)),key=ranks.__getitem__)]
+
+
+def _topology_match_steps(source,target,tolerance=1e-4,accept=None,scene=False):
     if source.key!=target.key or len(source.edge_lengths)!=len(target.edge_lengths):
         return None
     if not np.allclose(source.edge_lengths,target.edge_lengths,rtol=tolerance,atol=tolerance*1e-3):
@@ -282,8 +319,11 @@ def _topology_match_steps(source,target,tolerance=1e-4,accept=None):
                 order=tuple(face[(offset+direction*i)%len(face)] for i in range(len(face)))
                 if all(source.labels[a]==target.labels[b] for a,b in zip(first,order)):
                     merit=float(np.sum((source.normalized_uv[list(first)]-target.normalized_uv[list(order)])**2))
-                    candidates.append((merit,other,order))
-    for _,other,order in sorted(candidates):
+                    candidates.append((merit,other,order,direction))
+    candidates.sort()
+    if scene and len(candidates)>1:
+        candidates=_scene_order(source,target,first,candidates)
+    for _,other,order,_ in candidates:
         yield None
         mapping = _propagate(source,target,seed,other,order,tolerance)
         if mapping is not None and (accept is None or accept(source,target,mapping)):
@@ -291,10 +331,10 @@ def _topology_match_steps(source,target,tolerance=1e-4,accept=None):
     return None
 
 
-def match_steps(source,target,tolerance=1e-4):
-    mapping=yield from _topology_match_steps(source,target,tolerance)
+def match_steps(source,target,tolerance=1e-4,rank=None):
+    mapping=yield from _topology_match_steps(source,target,tolerance,scene=rank is not None)
     if mapping is not None:return mapping
-    return (yield from rigid_match_steps(source,target,tolerance))
+    return (yield from rigid_match_steps(source,target,tolerance,rank))
 
 
 def _similar_uvs(source, target, mapping):
@@ -312,11 +352,8 @@ def _similar_uvs(source, target, mapping):
     return bool(np.all(error <= STACK_UV_TOLERANCE * span))
 
 
-def _few_outliers(source, target, mapping):
-    """Accept edge-length mismatches only around at most two vertices."""
-    edges = np.asarray(list(target.edge_faces), dtype=np.int32)
-    near = np.linalg.norm(target.xyz[edges[:, 0]] - target.xyz[edges[:, 1]], axis=1)
-    far = np.linalg.norm(source.xyz[mapping[edges[:, 0]]] - source.xyz[mapping[edges[:, 1]]], axis=1)
+def same_lengths(edges, near, far, count):
+    """Accept edge-length mismatches only around at most two of count vertices."""
     bad = edges[np.abs(near - far) > STACK_GEOMETRY_TOLERANCE * np.maximum(near, far) + 1e-9]
     outliers = 0
     while len(bad):
@@ -326,11 +363,18 @@ def _few_outliers(source, target, mapping):
         bad = bad[(bad != vertex).all(axis=1)]
         outliers += 1
     # Small shells have no majority to outvote a deviating vertex.
-    return outliers * 20 <= len(target.uv_ids) and _similar_uvs(source, target, mapping)
+    return outliers * 20 <= count
+
+
+def _few_outliers(source, target, mapping):
+    edges = np.asarray(list(target.edge_faces), dtype=np.int32)
+    near = np.linalg.norm(target.xyz[edges[:, 0]] - target.xyz[edges[:, 1]], axis=1)
+    far = np.linalg.norm(source.xyz[mapping[edges[:, 0]]] - source.xyz[mapping[edges[:, 1]]], axis=1)
+    return same_lengths(edges, near, far, len(target.uv_ids)) and _similar_uvs(source, target, mapping)
 
 
 def _stack_match_steps(source, target):
-    mapping = yield from match_steps(source, target)
+    mapping = yield from match_steps(source, target, rank=_mapping_rank)
     if mapping is not None:
         return mapping
     if any(shell.score[0] or not math.isfinite(shell.score[1]) for shell in (source, target)):
@@ -338,11 +382,11 @@ def _stack_match_steps(source, target):
     # Near matches still need a complete topology mapping and similar 3D
     # face proportions. A matching silhouette by itself is insufficient.
     mapping = yield from _topology_match_steps(
-        source, target, STACK_GEOMETRY_TOLERANCE, accept=_similar_uvs)
+        source, target, STACK_GEOMETRY_TOLERANCE, accept=_similar_uvs, scene=True)
     if mapping is not None:
         return mapping
     return (yield from _topology_match_steps(
-        source, target, STACK_OUTLIER_TOLERANCE, accept=_few_outliers))
+        source, target, STACK_OUTLIER_TOLERANCE, accept=_few_outliers, scene=True))
 
 
 def analyse_steps(records):
@@ -469,7 +513,7 @@ def apply(prepared,plan,preserve_placement=False):
                 if groups!=current:
                     import json
                     data=uv_tool._mark_data(mesh)
-                    data[mesh.uv_set]={'topology':uv_tool._topology(mesh),'groups':groups,'format':2}
+                    data[mesh.uv_set]=uv_tool._mark_entry(mesh,groups)
                     entry['attributes']={uv_tool.MARK_ATTR:json.dumps(data)}
                 for name in ('before','after'):
                     entry[name]=entry[name].T.tolist()

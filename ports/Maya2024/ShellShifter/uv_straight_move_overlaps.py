@@ -12,7 +12,7 @@ stack nor moved.
 
 from __future__ import annotations
 
-from collections import defaultdict,OrderedDict
+from collections import Counter,defaultdict,OrderedDict
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Sequence, Tuple
 import json
@@ -105,6 +105,12 @@ def _selected_mesh_shapes(selection=None) -> List[str]:
     if not shapes:
         raise RuntimeError("Select one or more polygon meshes.")
     return shapes
+
+
+def _uv_editor_shapes() -> List[str]:
+    """The UV Editor shows highlighted meshes along with the selected ones."""
+    return _selected_mesh_shapes((cmds.ls(selection=True, long=True, objectsOnly=True) or []) +
+                                 (cmds.ls(hilite=True, long=True) or []))
 
 
 def _mesh_fn(shape: str) -> om.MFnMesh:
@@ -475,17 +481,37 @@ def _boxes_intersect(first, second) -> bool:
     )
 
 
-def _overlap_ratio(first: Shell, second: Shell) -> float:
+def _triangle_pairs(first, second):
+    """Triangles of two shells whose boxes intersect, in the order of a nested loop."""
+    if len(first)*len(second) <= 256:
+        boxes = [(triangle, _triangle_bbox(triangle)) for triangle in second]
+        for triangle in first:
+            box = _triangle_bbox(triangle)
+            for other, other_box in boxes:
+                if _boxes_intersect(box, other_box):
+                    yield triangle, other
+        return
+    from uv_straight_deps import np
+    a, b = np.array(first), np.array(second)
+    low, high, other_low, other_high = a.min(1), a.max(1), b.min(1)+GEOMETRY_EPSILON, b.max(1)
+    step = max(1, 2000000//len(second))  # Bounds the memory of one comparison.
+    for start in range(0, len(first), step):
+        hit = ((high[start:start+step, None] > other_low) &
+               (other_high > low[start:start+step, None]+GEOMETRY_EPSILON)).all(2)
+        for i, j in zip(*(index.tolist() for index in np.nonzero(hit))):
+            yield first[start+i], second[j]
+
+
+def _overlap_ratio(first: Shell, second: Shell, enough: float = 1.0) -> float:
+    """Covered part of the smaller shell. Stops counting once it reaches `enough`."""
     smaller_area = min(first.area, second.area)
     if smaller_area <= GEOMETRY_EPSILON or not _boxes_intersect(first.bbox, second.bbox):
         return 0.0
     overlap_area = 0.0
-    first_triangles = [(triangle, _triangle_bbox(triangle)) for triangle in first.triangles]
-    second_triangles = [(triangle, _triangle_bbox(triangle)) for triangle in second.triangles]
-    for first_triangle, first_box in first_triangles:
-        for second_triangle, second_box in second_triangles:
-            if _boxes_intersect(first_box, second_box):
-                overlap_area += _triangle_intersection_area(first_triangle, second_triangle)
+    for first_triangle, second_triangle in _triangle_pairs(first.triangles, second.triangles):
+        overlap_area += _triangle_intersection_area(first_triangle, second_triangle)
+        if overlap_area >= enough*smaller_area:
+            break
     return min(1.0, overlap_area / smaller_area)
 
 
@@ -511,7 +537,9 @@ def _overlap_groups(shells: Sequence[Shell]) -> List[List[Shell]]:
             second = shells[second_index]
             if second.bbox[0] >= first.bbox[2] - GEOMETRY_EPSILON:
                 break
-            if _overlap_ratio(first, second) + GEOMETRY_EPSILON >= OVERLAP_THRESHOLD:
+            if find(first_index) == find(second_index):
+                continue  # Already in one stack through another shell.
+            if _overlap_ratio(first, second, OVERLAP_THRESHOLD) + GEOMETRY_EPSILON >= OVERLAP_THRESHOLD:
                 union(first_index, second_index)
 
     by_root = defaultdict(list)
@@ -570,7 +598,9 @@ def _shells_with_any_overlap(shells: Sequence[Shell]) -> List[Shell]:
             second = shells[second_index]
             if second.bbox[0] >= first.bbox[2] - GEOMETRY_EPSILON:
                 break
-            if _overlap_ratio(first, second) > GEOMETRY_EPSILON:
+            if first_index in matched_indices and second_index in matched_indices:
+                continue
+            if _overlap_ratio(first, second, 2*GEOMETRY_EPSILON) > GEOMETRY_EPSILON:
                 matched_indices.update((first_index, second_index))
     return [shell for index, shell in enumerate(shells) if index in matched_indices]
 
@@ -675,8 +705,8 @@ def _extract_shells(
     if len(u_values) == 0:
         return [], 0
 
-    # Python API 2.0 returns (number_of_shells, shell_id_per_uv).
-    shell_count, shell_ids = fn_mesh.getUvShellsIds(uv_set)
+    from uv_straight_groups import uv_shells
+    shell_count, shell_ids = uv_shells(fn_mesh, uv_set)
     uv_counts, assigned_uvs = fn_mesh.getAssignedUVs(uv_set)
     transform = (cmds.listRelatives(shape, parent=True, fullPath=True) or [shape])[0]
     geometry_shell_ids = _face_geometry_shell_ids(fn_mesh)
@@ -784,6 +814,16 @@ def _object_components(groups: Sequence[Sequence[Shell]]) -> List[List[str]]:
     return components
 
 
+def _component_groups(groups):
+    """Object components with their overlap groups; a group never spans two components."""
+    components = _object_components(groups)
+    index = {owner: n for n, component in enumerate(components) for owner in component}
+    related = [[] for _ in components]
+    for group in groups:
+        related[index[group[0].owner]].append(group)
+    return list(zip(components, related))
+
+
 def build_plan(
     source_tile: Tuple[int, int] = (0, 0),
     source_tile_only: bool = False,
@@ -824,31 +864,18 @@ def build_plan(
         else:
             automatic_groups.append(group)
 
-    pending = [
-        (component, [group for group in automatic_groups
-                     if any(shell.owner in component for shell in group)])
-        for component in _object_components(automatic_groups)
-    ]
+    kept = {id(shell) for shell in keepers}
+    pending = _component_groups(automatic_groups)
     while pending:
         component, related = pending.pop(0)
-        component_has_blue = any(
-            shell.owner in component and shell.is_blue
-            for group in related
-            for shell in group
-        )
+        coverages = Counter(owner for group in related for owner in {shell.owner for shell in group})
+        blue = Counter(shell.owner for group in related for shell in group if shell.is_blue)
+        red = Counter(shell.owner for group in related for shell in group if not shell.is_blue)
+        component_has_blue = bool(blue)
 
         def anchor_score(object_name: str) -> Tuple[int, int, int, int, str]:
-            coverage = sum(any(shell.owner == object_name for shell in group) for group in related)
-            blue_shells = sum(
-                shell.owner == object_name and shell.is_blue
-                for group in related
-                for shell in group
-            )
-            red_shells = sum(
-                shell.owner == object_name and not shell.is_blue
-                for group in related
-                for shell in group
-            )
+            coverage, blue_shells, red_shells = (
+                coverages[object_name], blue[object_name], red[object_name])
             if not component_has_blue:
                 # In an all-red family there is no orientation preference. Keep
                 # the mesh represented in the greatest number of overlap groups;
@@ -876,7 +903,7 @@ def build_plan(
 
         unresolved = []
         for group in related:
-            if any(shell in keepers for shell in group):
+            if any(id(shell) in kept for shell in group):
                 continue
             local = [shell for shell in group if shell.owner == anchor]
             # A mesh may participate in only part of a connected overlap family.
@@ -892,16 +919,13 @@ def build_plan(
             keeper = min(group,key=lambda shell:(not shell.is_blue,
                          shell.owner != anchor,object_rank[shell.owner],shell.shell_id))
             keepers.append(keeper)
+            kept.add(id(keeper))
             movers.extend(shell for shell in group if shell is not keeper)
 
         # At least one group is consumed per iteration: the anchor comes from
         # related. Repartition only the unresolved groups to preserve coherent
         # choices across all shells that can share an original.
-        for remainder in _object_components(unresolved):
-            pending.append((remainder, [
-                group for group in unresolved
-                if any(shell.owner in remainder for shell in group)
-            ]))
+        pending.extend(_component_groups(unresolved))
 
     return Plan(
         shells=shells,
@@ -976,7 +1000,7 @@ def select_tile(tile, shapes=None):
     from uv_straight_pack import _visible_faces, _uv_face_group_mode
     from uv_straight_groups import face_shells
     from uv_straight_materials import packing_materials, packing_mask
-    shapes = _selected_mesh_shapes() if shapes is None else shapes
+    shapes = _uv_editor_shapes() if shapes is None else shapes
     meshes = []
     selected = _selected_uv_ids_by_shape()
     for shape in shapes:
@@ -1004,7 +1028,8 @@ def select_tile(tile, shapes=None):
                 center = (sum(x for x,y in points)/len(points),sum(y for x,y in points)/len(points))
                 if (math.floor(center[0]),math.floor(center[1])) != (u,v):continue
                 components.extend(mesh.components(ids));count += 1
-    uv.select_uv_shell_components(components)
+    # Keep every mesh in the UV Editor, so the next tile finds its shells too.
+    uv.select_uv_shell_components(components, [mesh.name for mesh in meshes])
     return count
 
 
@@ -1073,24 +1098,25 @@ def flip(axis):
     if axis not in ('U', 'V'):
         raise ValueError("Flip axis must be 'U' or 'V'.")
     _, meshes = uv._selection()
-    plans = []
+    plans, count = [], 0
     coordinate = 0 if axis == 'U' else 1
     for mesh in meshes:
+        positions = {}
         for shell in mesh.shells():
             values = [mesh.points[index][coordinate] for index in shell]
             pivot = (min(values)+max(values))*.5
-            positions = {}
             for index in shell:
                 point = list(mesh.points[index])
                 point[coordinate] = 2.*pivot-point[coordinate]
                 positions[index] = tuple(point)
-            plans.append((mesh, positions))
-    if not plans:
+            count += 1
+        plans.append((mesh, positions))
+    if not count:
         raise ValueError('Select one or more UV shells to flip.')
     with uv._undo('ShellShifter Flip ' + axis):
         for mesh, positions in plans:
             mesh.write(positions)
-    return len(plans)
+    return count
 
 
 _move_shell_cache=OrderedDict()
@@ -1155,7 +1181,7 @@ def rotate_selected_shells(degrees):
                     span=np.ptp(after[group['ids']],axis=0);group['axis']='H' if span[0]>=span[1] else 'V'
                 groups.append(group)
             if groups!=current:
-                data=uv._mark_data(mesh);data[uv_set]={'topology':uv._topology(mesh),'groups':groups,'format':2}
+                data=uv._mark_data(mesh);data[uv_set]=uv._mark_entry(mesh,groups)
                 entry['attributes']={uv.MARK_ATTR:json.dumps(data)}
         entries.append(entry)
     if entries:
@@ -1165,7 +1191,7 @@ def rotate_selected_shells(degrees):
 
 
 def _move_shell_labels(fn,handle,uv_set):
-    """Reuse native shell connectivity only while the full UV assignment matches."""
+    """Reuse shell connectivity only while the full UV assignment matches."""
     from uv_straight_deps import np
     counts,ids=fn.getAssignedUVs(uv_set)
     signature=(fn.numUVs(uv_set),np.asarray(counts,dtype=np.int32).tobytes(),
@@ -1173,7 +1199,8 @@ def _move_shell_labels(fn,handle,uv_set):
     key=(handle.hashCode(),uv_set);entry=_move_shell_cache.get(key)
     if (entry is None or not entry[0].isValid() or not entry[0].isAlive() or
             entry[0].object()!=handle.object() or entry[1]!=signature):
-        _,labels=fn.getUvShellsIds(uv_set)
+        from uv_straight_groups import uv_shells
+        _,labels=uv_shells(fn,uv_set)
         entry=(handle,signature,np.asarray(labels,dtype=np.int32))
         _move_shell_cache[key]=entry
     _move_shell_cache.move_to_end(key)

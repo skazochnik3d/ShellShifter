@@ -14,6 +14,7 @@ from uv_straight_transfer_images import image_bit_depth
 
 
 EXTENSIONS = {'.tif', '.tiff', '.tga', '.png'}
+_outputs = {}  # Files written in this Maya session and their modification time.
 HIGH_PRECISION = {
     QtGui.QImage.Format_Grayscale16, QtGui.QImage.Format_RGBX64,
     QtGui.QImage.Format_RGBA64, QtGui.QImage.Format_RGBA64_Premultiplied,
@@ -220,7 +221,19 @@ def _write(path, pixels, depth, color_space):
         temporary.unlink(missing_ok=True)
 
 
-def convert(path, directory, size, fmt, depth, *, thresholds=_thresholds):
+def _key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _belongs_to_another(target, source, taken):
+    """The output name is used by another file of the batch, or by a texture beside the source."""
+    if _key(target) in taken:
+        return True
+    return (target.exists() and os.path.samefile(target.parent, source.parent) and
+            _outputs.get(_key(target)) != target.stat().st_mtime_ns)
+
+
+def convert(path, directory, size, fmt, depth, *, thresholds=_thresholds, taken=()):
     """Convert one file, retaining aspect ratio and the source alpha channel."""
     source = Path(path)
     if source.suffix.lower() not in EXTENSIONS:
@@ -230,6 +243,8 @@ def convert(path, directory, size, fmt, depth, *, thresholds=_thresholds):
     target = Path(directory) / (source.stem + '.' + fmt)
     if target.exists() and os.path.samefile(target, source):
         raise ValueError('The output would replace its source file. Choose another folder.')
+    if _belongs_to_another(target, source, taken):
+        raise ValueError('{} already belongs to another texture. Convert this file to another folder.'.format(target.name))
     pixels, input_depth, color_space = _read(source)
     height, width = pixels.shape[:2]
     if size:
@@ -244,6 +259,7 @@ def convert(path, directory, size, fmt, depth, *, thresholds=_thresholds):
         values = _resize(pixels, width, height, input_depth, normal)
         result = _quantize(values, depth, normal, thresholds)
     _write(target, result, depth, color_space)
+    _outputs[_key(target)] = target.stat().st_mtime_ns
     return target
 
 
@@ -257,10 +273,10 @@ def convert_batch(paths, directory, size, fmt, depth, progress=None):
             return cached(shape, seed)
         return _thresholds(shape, seed)
 
-    count, errors = 0, []
+    count, errors, taken = 0, [], {_key(path) for path in paths}
     for index, path in enumerate(paths):
         try:
-            convert(path, directory, size, fmt, depth, thresholds=thresholds)
+            taken.add(_key(convert(path, directory, size, fmt, depth, thresholds=thresholds, taken=taken)))
             count += 1
         except Exception as error:
             errors.append('{}: {}'.format(Path(path).name, error))

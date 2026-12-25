@@ -56,11 +56,10 @@ appear in the Check for Updates tooltip without opening automatic error dialogs.
   weights, non-selected shells, other UV sets and mesh history are retained.
   Partial component selections move only their selected UVs; unselected points
   in the same shell are exact temporary anchors on CPU, GPU and native refinement.
-  Guides assigned with **Shift + wheel** opt the touched shell into a full
-  Unfold/Relax solve, even when only one UV is selected (also Relax H/V).
-  This per-guide scope is saved in the scene and UV set. Removing those guides
-  restores partial-selection behavior. Older wheel guides need one wheel update
-  to record this scope; ordinary Mark/Edit Pins guides retain partial selection.
+  The selected part is unfolded at the texel density of the untouched part.
+  Right after **Shift + wheel**, while the selection is unchanged, Unfold/Relax
+  (also Relax H/V) solve the whole shell, even when only one UV is selected.
+  Any other selection limits the solve to the selected UVs.
   Geometry vertices at UV seams affect their corresponding UV copies. Selecting
   a complete shell or object keeps the full-shell solve. Temporary anchors do
   not change saved pin weights or guide metadata. For partial selections,
@@ -68,7 +67,8 @@ appear in the Check for Updates tooltip without opening automatic error dialogs.
   Coincident selected shell copies, including mirrored copies with reversed
   winding, different UV numbering or different internal diagonals, automatically
   share one solve. Matching checks every UV and surface coverage, allowing a
-  small numerical tolerance. Copies
+  small numerical tolerance, and the 3D shape at any uniform scale: different
+  shapes laid over each other in UV are solved separately. Copies
   receive the same displacements, retaining tiny initial offsets. Unselected
   copies are untouched; fixed UVs from every participating copy constrain the
   shared solve. Incompatible guide/pin constraints or ambiguous correspondence
@@ -335,7 +335,7 @@ appear in the Check for Updates tooltip without opening automatic error dialogs.
   without moving UVs; repeated analysis uses the current selection. UV operations
   support Undo. Geometry-based **Stack Shells** is in Unwrap.
   **Select in Tile** reuses the packing tile picker: hover a UV tile and click
-  to select its contained whole shells on the selected meshes / hierarchy.
+  to select its contained whole shells on the meshes shown in the UV Editor.
   Hidden objects, hidden group shells and active material / UV Editor face
   filters are respected. Shells crossing tile edges are excluded; Esc / right-click
   cancels the picker.

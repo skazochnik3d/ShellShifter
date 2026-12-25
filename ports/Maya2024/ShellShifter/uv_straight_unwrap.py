@@ -48,46 +48,29 @@ class Surface:
         self.valid = (length > 1e-12) & (height > length*1e-10)
         self.xyz = xyz
         self.by_shell = defaultdict(list)
-        edges = defaultdict(lambda: defaultdict(int))
-        for n, triangle in enumerate(self.triangles):
-            owner = mesh.shell_ids[int(triangle[0])]
-            self.by_shell[owner].append(n)
-            for a, b in zip(triangle, np.roll(triangle, -1)):
-                edges[owner][tuple(sorted((int(a), int(b))))] += 1
+        for n, first in enumerate(self.triangles[:, 0].tolist()):
+            self.by_shell[mesh.shell_ids[first]].append(n)
         self.disks = set()
-        self.metric_edges = {}
         for owner, rows in self.by_shell.items():
-            degree = defaultdict(int)
-            for (a, b), count in edges[owner].items():
-                if count == 1:
-                    degree[a] += 1; degree[b] += 1
-            euler = len({int(i) for i in self.triangles[rows].ravel()})-len(edges[owner])+len(rows)
+            triangles = self.triangles[rows]
+            pairs = np.sort(triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+            edges, uses = np.unique(pairs, axis=0, return_counts=True)
+            degree = np.unique(edges[uses == 1], return_counts=True)[1]
             # A partial slit can have disk Euler characteristic but a pinched
             # boundary. Unfold3D may crash there; require a manifold contour.
-            if (euler == 1 and degree and all(v == 2 for v in degree.values())
-                    and max(edges[owner].values()) <= 2):
+            if (len(np.unique(triangles))-len(edges)+len(rows) == 1 and len(degree)
+                    and np.all(degree == 2) and uses.max() <= 2):
                 self.disks.add(owner)
-            lengths = {}
-            for triangle, points in zip(self.triangles[rows], self.xyz[rows]):
-                for k in range(3):
-                    a, b = int(triangle[k]), int(triangle[(k+1) % 3])
-                    length = float(np.linalg.norm(points[k]-points[(k+1) % 3]))
-                    if a != b and length > 1e-12:
-                        lengths[tuple(sorted((a, b)))] = length
-            self.metric_edges[owner] = lengths
 
-    def length_error(self, shell, positions):
-        """Relative edge/diagonal strain, ignoring uniform shell scale."""
-        lengths = self.metric_edges[self.mesh.shell_ids[min(shell)]]
-        if not lengths:
-            return 0., 1.
-        ratios = np.array([math.dist(positions[a], positions[b])/length
-                           for (a, b), length in lengths.items()])
-        total = float(ratios.sum())
-        if total <= 1e-30 or not np.isfinite(ratios).all():
-            return float('inf'), 1.
-        scale = float(np.dot(ratios, ratios)/total)
-        return float(np.sqrt(np.mean((ratios/scale-1.)**2))), scale
+    def lengths(self, owner):
+        """3D edge and diagonal lengths of one shell."""
+        lengths = {}
+        for triangle, points in zip(self.triangles[self.by_shell[owner]].tolist(), self.xyz[self.by_shell[owner]]):
+            for k in range(3):
+                length = float(np.linalg.norm(points[k]-points[(k+1) % 3]))
+                if triangle[k] != triangle[(k+1) % 3] and length > 1e-12:
+                    lengths[tuple(sorted((triangle[k], triangle[(k+1) % 3])))] = length
+        return lengths
 
     def stretch_energy(self, shell, positions):
         """Symmetric stretch/compression cost, with the best uniform UV scale."""
@@ -103,47 +86,6 @@ class Surface:
         forward = float(np.dot(weights, np.sum(singular**2, axis=1)))
         inverse = float(np.dot(weights, np.sum(1./np.maximum(singular**2, 1e-30), axis=1)))
         return 2.*math.sqrt(forward*inverse)
-
-    def refine(self, shell, positions):
-        """Free global length fitting; no borders are pinned or rectangularized."""
-        before = self.quality(shell, positions)
-        error, scale = self.length_error(shell, positions)
-        if before[0] or error <= 2e-4 or not math.isfinite(error):
-            return None
-        from uv_straight import _global_length_relax
-        neighbors = defaultdict(dict)
-        for (a, b), length in self.metric_edges[self.mesh.shell_ids[min(shell)]].items():
-            neighbors[a][b] = neighbors[b][a] = length*scale
-        orientation = {}
-        for n in self.by_shell[self.mesh.shell_ids[min(shell)]]:
-            if not self.valid[n]:
-                continue
-            tri = tuple(int(i) for i in self.triangles[n])
-            a, b, c = (positions[i] for i in tri)
-            area = (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
-            orientation[tri] = (1. if area > 0. else -1., abs(area)*.01)
-        initial = {i: positions[i] for i in shell}
-        initial_energy = self.stretch_energy(shell, initial)
-        refined = _global_length_relax(initial, neighbors, defaultdict(set), set(),
-                                      initial, 0., orientation,
-                                      passes=40 if len(shell) <= 4096 else 16)
-        # Conformal maps can have correct angles yet an uneven local scale.
-        # Accept better metric fit with only a small angle tradeoff; protect
-        # narrow faces and never introduce new collapsed/inverted triangles.
-        # A full length fit can overcorrect a curved surface. Backtracking
-        # keeps a useful partial correction instead of rejecting the whole pass.
-        for step in range(8):
-            fraction = .5**step
-            candidate = {i: tuple(initial[i][d]+fraction*(refined[i][d]-initial[i][d])
-                                  for d in (0, 1)) for i in shell}
-            after = self.quality(shell, candidate)
-            improved, _ = self.length_error(shell, candidate)
-            if (after[0] == 0 and improved < error*.99
-                    and after[1] <= max(1.03, before[1]*1.03)
-                    and after[2] <= max(1.1, before[2]*1.05)
-                    and self.stretch_energy(shell, candidate) < initial_energy-1e-6):
-                return candidate
-        return None
 
     def quality(self, shell, positions):
         """Scale-independent mean/worst stretch, with explicit inversion checks."""
@@ -167,6 +109,52 @@ class Surface:
         flipped = min(int(np.count_nonzero(det > 0.)), int(np.count_nonzero(det < 0.)))
         return (collapsed+flipped, float(np.average(ratios, weights=self.area[rows])), float(ratios.max()))
 
+    def conformal(self, rows, labels, free, values, winding=1.):
+        """Exact least-squares conformal map of some triangles around the values that are not free.
+
+        labels holds the unknowns (u, v, u, v, u, v) of each triangle.
+        """
+        length, height, tx = self.length[rows], self.height[rows], self.x[rows]
+        weight = np.sqrt(length*height)
+        gx = np.stack((-height, height, np.zeros(len(rows))), axis=1)/weight[:, None]
+        gy = np.stack((tx-length, -tx, length), axis=1)/weight[:, None]
+        coefficients = np.empty((len(rows), 2, 6))
+        coefficients[:, 0, 0::2] = gx; coefficients[:, 0, 1::2] = -winding*gy
+        coefficients[:, 1, 0::2] = gy; coefficients[:, 1, 1::2] = winding*gx
+        rhs = -np.einsum('tjk,tk->tj', coefficients, values[labels])
+        def transpose(residual):
+            weights = np.einsum('tj,tjk->tk', residual, coefficients)
+            return np.bincount(labels.ravel(), weights=weights.ravel(), minlength=len(values))
+        from uv_straight_solver import block_solver
+        solve = block_solver(labels, free)(coefficients.transpose(0, 2, 1) @ coefficients)
+        if solve is None:
+            return None
+        # Normal equations square the condition number: repeat on the true residual.
+        for _ in range(8):
+            step = solve(transpose(rhs))
+            values = values+step
+            rhs -= np.einsum('tjk,tk->tj', coefficients, step[labels])
+            if not np.abs(step).max() > 1e-10*np.abs(values).max():
+                break
+        return values if np.isfinite(values).all() else None
+
+    def stretch(self, rows, positions, density):
+        """Folded triangles, and the mean stretch energy (4 is ideal), at a signed UV area per 3D area."""
+        points = np.array([positions[i] for i in self.triangles[rows].ravel().tolist()], dtype=float).reshape(-1, 3, 2)
+        p = (points[:, 1]-points[:, 0])/self.length[rows, None]
+        q = (points[:, 2]-points[:, 0]-p*self.x[rows, None])/self.height[rows, None]
+        det = (p[:, 0]*q[:, 1]-p[:, 1]*q[:, 0])/density
+        good = det > 1e-7
+        if not good.all():
+            return int(np.count_nonzero(~good)), float('inf')
+        norm = np.sum(p*p+q*q, axis=1)/abs(density)
+        return 0, float(np.average(norm*(1.+det**-2), weights=self.area[rows]))
+
+    def density(self, rows, positions):
+        points = np.array([positions[i] for i in self.triangles[rows].ravel().tolist()], dtype=float).reshape(-1, 3, 2)
+        ab, ac = points[:, 1]-points[:, 0], points[:, 2]-points[:, 0]
+        return float((ab[:, 0]*ac[:, 1]-ab[:, 1]*ac[:, 0]).sum()/(2.*self.area[rows].sum()))
+
     def seed(self, shell):
         """Least-squares conformal map, using Maya's actual face triangulation."""
         ids = sorted(shell)
@@ -177,14 +165,7 @@ class Surface:
             return None
         index = {i: j for j, i in enumerate(ids)}
         tri = np.array([[index[int(i)] for i in t] for t in self.triangles[rows]])
-        length, height, tx = self.length[rows], self.height[rows], self.x[rows]
-        weight = np.sqrt(length*height)
-        gx = np.stack((-height, height, np.zeros(len(rows))), axis=1)/weight[:, None]
-        gy = np.stack((tx-length, -tx, length), axis=1)/weight[:, None]
         labels = np.stack((2*tri, 2*tri+1), axis=2).reshape(-1, 6)
-        coefficients = np.empty((len(rows), 2, 6))
-        coefficients[:, 0, 0::2] = gx; coefficients[:, 0, 1::2] = -gy
-        coefficients[:, 1, 0::2] = gy; coefficients[:, 1, 1::2] = gx
 
         # Two geodesic sweeps find well-separated boundary anchors even when
         # the mesh folds in 3D (for example, the two sides of a cylinder seam).
@@ -224,25 +205,8 @@ class Surface:
         values = np.zeros(count)
         # A unit gauge keeps the numerical solve independent of scene units.
         values[fixed] = [0., 0., 1., 0.]
-        rhs = -np.einsum('tjk,tk->tj', coefficients, values[labels]).ravel()
-        if len(ids) <= 128:
-            matrix = np.zeros((2*len(rows), count))
-            for k in range(6):
-                matrix[np.arange(2*len(rows)), np.repeat(labels[:, k], 2)] += coefficients[:, :, k].ravel()
-            values[free] = np.linalg.lstsq(matrix[:, free], rhs, rcond=None)[0]
-        else:
-            # Sparse LSQR needs O(UVs+triangles) memory and only NumPy. Avoid
-            # allocating a quadratic dense matrix on large production shells.
-            diagonal = np.bincount(labels.ravel(), weights=np.sum(coefficients**2, axis=1).ravel(), minlength=count)
-            scale = 1./np.sqrt(np.maximum(diagonal[free], 1e-30))
-            def multiply(x):
-                full = np.zeros(count); full[free] = x*scale
-                return np.einsum('tjk,tk->tj', coefficients, full[labels]).ravel()
-            def transpose(x):
-                weights = np.einsum('tj,tjk->tk', x.reshape(-1, 2), coefficients)
-                return np.bincount(labels.ravel(), weights=weights.ravel(), minlength=count)[free]*scale
-            values[free] = _lsqr(multiply, transpose, rhs, len(free))*scale
-        if not np.isfinite(values).all():
+        values = self.conformal(rows, labels, np.bincount(free, minlength=count) > 0, values)
+        if values is None:
             return None
         points = values.reshape(-1, 2)
         span = float(np.ptp(points, axis=0).max())
@@ -250,40 +214,6 @@ class Surface:
             return None
         points = (points-np.mean(points, axis=0))/span
         return {i: tuple(points[j]) for j, i in enumerate(ids)}
-
-
-def _lsqr(multiply, transpose, rhs, count):
-    """Golub-Kahan least squares with right Jacobi scaling and a bounded solve."""
-    x = np.zeros(count)
-    beta = float(np.linalg.norm(rhs))
-    if beta == 0.:
-        return x
-    u = rhs/beta; v = transpose(u)
-    alpha = float(np.linalg.norm(v))
-    if alpha == 0.:
-        return x
-    v /= alpha; w = v.copy(); rho_bar, phi_bar = alpha, beta
-    norm = alpha*alpha
-    for _ in range(min(2000, max(200, count))):
-        u = multiply(v)-alpha*u; beta = float(np.linalg.norm(u))
-        if beta:
-            u /= beta
-        v = transpose(u)-beta*v; alpha = float(np.linalg.norm(v))
-        if alpha:
-            v /= alpha
-        norm += beta*beta+alpha*alpha
-        rho = math.hypot(rho_bar, beta)
-        if rho == 0.:
-            break
-        c, s = rho_bar/rho, beta/rho
-        theta, rho_bar = s*alpha, -c*alpha
-        phi, phi_bar = c*phi_bar, s*phi_bar
-        x += (phi/rho)*w; w = v-(theta/rho)*w
-        # Normal-equation residual tests stationarity also when a curved
-        # surface cannot have zero conformal residual.
-        if alpha*abs(s*phi) <= 1e-9*math.sqrt(norm)*max(abs(phi_bar), 1e-30):
-            break
-    return x
 
 
 def _better(candidate, reference):
@@ -294,59 +224,191 @@ def _better(candidate, reference):
     return candidate[1] <= reference[1]+1e-5 and candidate[2] <= reference[2]*1.05+1e-5
 
 
+def fit_shells(mesh, surface, shells, current, steps=30, reseed=True, keep_place=False):
+    """Least distorted simple layout of each shell as {smallest UV: positions}.
+
+    Starts from the better of the current UVs and an exact conformal map. A
+    shell is missing from the result when neither gives a valid start.
+    """
+    # Place before refining: the refinement certifies the coordinates Maya stores.
+    moved = lambda shell, positions: place(surface, shell, positions, current) if keep_place else positions
+    from uv_straight_solver import _border_edges, _refine_chart, _ring_seed, simple_boundary
+    fitted, crossed = {}, {}
+    for shell in shells:
+        key, owner = min(shell), mesh.shell_ids[min(shell)]
+        rows = surface.by_shell[owner]
+        border = _border_edges(surface.triangles[rows].tolist())
+        if not border:
+            continue
+        original = {i: current[i] for i in shell}
+        folded = surface.quality(shell, original)[0]
+        energy = float('inf')
+        if not folded and simple_boundary(border, original):
+            energy = surface.stretch_energy(shell, original)
+            if energy <= 4.000001:
+                fitted[key] = original
+                continue
+        elif not folded and not reseed:
+            crossed[key] = original
+        starts = [(energy, original)] if math.isfinite(energy) else []
+        if reseed or folded:
+            seed = surface.seed(shell)
+            if (seed is None or surface.quality(shell, seed)[0]) and owner not in surface.disks and len(shell) <= 384:
+                seed = _ring_seed([f for f in mesh.faces if mesh.shell_ids[f[0]] == owner], surface.lengths(owner))
+            if seed is not None and seed.keys() == shell:
+                seed = moved(shell, seed)
+            if seed is not None and seed.keys() == shell and not surface.quality(shell, seed)[0]:
+                if simple_boundary(border, seed):
+                    starts.append((surface.stretch_energy(shell, seed), seed))
+                elif owner in surface.disks:
+                    crossed[key] = seed
+        for _, start in sorted(starts, key=lambda entry: entry[0]):
+            result = _refine_chart(surface, shell, start, steps)
+            if result is None and start is not original:
+                result = start  # Zero-area 3D triangles: keep the valid map as it is.
+            if result is not None:
+                fitted[key] = result
+                break
+    # Without distortion the remaining shells lie across themselves. Maya's solver
+    # bends disks apart on a disposable copy, away from the user's mesh.
+    crossed = {key: seed for key, seed in crossed.items() if key not in fitted}
+    start = {i: p for key, seed in crossed.items() if mesh.shell_ids[key] in surface.disks for i, p in seed.items()}
+    apart = {}
+    if start:
+        from uv_straight_unfold_bridge import separate
+        try:
+            apart = separate(mesh, start)
+        except (RuntimeError, ValueError) as error:
+            cmds.warning('ShellShifter: overlapping shells kept: {}'.format(error))
+    for key, seed in crossed.items():
+        shell = set(seed)
+        fitted[key] = _refine_chart(surface, shell, seed, steps, overlap=True) or seed
+        if key in apart:
+            result = _refine_chart(surface, shell, moved(shell, {i: apart[i] for i in shell}), steps)
+            # A crumpled shell is worse than an overlap the user can see and cut.
+            if result and surface.stretch_energy(shell, result) <= 1.5*surface.stretch_energy(shell, fitted[key]):
+                fitted[key] = result
+    return fitted
+
+
+def fit_selection(mesh, surface, shell, start, fixed, groups=()):
+    """Least distorted layout of the UVs that are not fixed, or None when only folded ones are found.
+
+    Only triangles touching a loose UV count, at the texel density of the triangles that stay.
+    start holds straight guides and the exact fixed UVs.
+    """
+    from uv_straight_solver import GUIDED_STEPS, _border_edges, _refine_chart, _shared_axes, simple_boundary
+    if len(fixed) == 1 and not groups:
+        # One UV holds neither angle nor size: fit the whole shell, then bring that UV back.
+        hold, = fixed
+        result = fit_shells(mesh, surface, [shell], start, keep_place=True).get(min(shell))
+        return result and {i: start[i] if i == hold else tuple(np.float32(np.add(np.subtract(p, result[hold]), start[hold])).tolist())
+                           for i, p in result.items()}
+    ids, owner = sorted(shell), mesh.shell_ids[min(shell)]
+    rows = np.array(surface.by_shell[owner], dtype=int)
+    touched = np.isin(surface.triangles[rows], sorted(shell-fixed)).any(axis=1)
+    rows, still = rows[touched], rows[~touched]
+    still = still[surface.valid[still]]
+    if not len(rows) or not surface.valid[rows].all():
+        return None
+    density = surface.density(still if len(still) else rows, start)
+    if not math.isfinite(density) or abs(density) < 1e-30:
+        return None
+    border = _border_edges(surface.triangles[surface.by_shell[owner]].tolist())
+    tri = np.searchsorted(ids, surface.triangles[rows])
+    (across, loose_u), (up, loose_v) = _shared_axes(ids, groups, fixed)
+    labels = np.stack((2*across[tri], 2*up[tri]+1), axis=2).reshape(-1, 6)
+    free = np.zeros(2*len(ids), dtype=bool)
+    free[labels] = True
+    free[0::2] &= loose_u; free[1::2] &= loose_v
+    values = np.array([start[i] for i in ids], dtype=float)
+    values = np.stack((values[across, 0], values[up, 1]), axis=1).ravel()
+    values = surface.conformal(rows, labels, free, values, math.copysign(1., density))
+    starts = []
+    def offer(positions):
+        positions = {i: tuple(start[i] if i in fixed else positions[i]) for i in ids}
+        # Without untouched triangles the fixed UVs alone set the size.
+        scale = density if len(still) or positions == start else surface.density(rows, positions)
+        if scale/density > 1e-12:
+            folded, energy = surface.stretch(rows, positions, scale)
+            if not folded:
+                starts.append((not simple_boundary(border, positions), energy, positions, scale))
+    offer(start)
+    if values is not None:
+        offer(dict(zip(ids, np.stack((values[2*across], values[2*up+1]), axis=1).tolist())))
+    if not starts and not groups and owner in surface.disks:
+        from uv_straight_unfold_bridge import separate
+        try:
+            offer(separate(mesh, start, shell-fixed))
+        except (RuntimeError, ValueError) as error:
+            cmds.warning('ShellShifter: Unfold3D skipped: {}'.format(error))
+    for crossed, _, positions, scale in sorted(starts, key=lambda entry: entry[:2]):
+        result = _refine_chart(surface, shell, positions, GUIDED_STEPS, groups, fixed, crossed, rows, scale)
+        if result is not None:
+            return result
+    return None
+
+
+def place(surface, shell, positions, original):
+    """Move a fitted shell onto its old UVs: same centre, direction, size and winding."""
+    ids = sorted(shell)
+    local = np.searchsorted(ids, surface.triangles[surface.by_shell[surface.mesh.shell_ids[ids[0]]]])
+    old, uv = (np.array([p[i] for i in ids], dtype=float) for p in (original, positions))
+    def areas(points):
+        a, b = points[local[:, 1]]-points[local[:, 0]], points[local[:, 2]]-points[local[:, 0]]
+        return a[:, 0]*b[:, 1]-a[:, 1]*b[:, 0]
+    before, fitted = areas(old), areas(uv)
+    span = float(np.ptp(old, axis=0).max())
+    limit = max(span, 1e-12)**2*1e-12
+    signs = before[np.abs(before) > limit]
+    if (np.count_nonzero(signs < 0) > np.count_nonzero(signs > 0)) != (fitted.sum() < 0):
+        uv[:, 1] *= -1
+    center = old.mean(axis=0)
+    uv -= uv.mean(axis=0)
+    left, _, right = np.linalg.svd(uv.T @ (old-center))
+    left[:, -1] *= np.linalg.det(left @ right)
+    area = np.abs(before).sum()
+    # A completely flattened line has a useful span but no UV area.
+    scale = np.sqrt(area if area > limit else (span if span > 1e-12 else 1.)**2) / np.sqrt(np.abs(fitted).sum())
+    uv = (uv @ (left @ right)*scale + center).astype(np.float32).astype(float)
+    return dict(zip(ids, map(tuple, uv)))
+
+
 def unfold(mesh):
     from uv_straight import Mesh
     from uv_straight_pack_commit import commit
 
     surface = Surface(mesh)
     shells = mesh.all_shells()
-    positions, seeded = dict(mesh.points), set()
-    for n, shell in enumerate(shells):
+    positions = dict(mesh.points)
+    fitted = fit_shells(mesh, surface, shells, positions)
+    # Closed shells and shells with several holes may have no valid start yet.
+    rest = [shell for shell in shells if min(shell) not in fitted]
+    for result in fitted.values():
+        positions.update(result)
+    seeded = 0
+    for shell in rest:
         seed = surface.seed(shell)
         if seed and _better(surface.quality(shell, seed), surface.quality(shell, positions)):
-            positions.update(seed); seeded.add(n)
+            positions.update(seed); seeded += 1
     _write(mesh, positions, commit)
-    # Keep the native solver away from closed/periodic shells. A shell with
-    # holes no longer disables native unfolding for the other, valid disks.
-    disks = [shell for shell in shells if mesh.shell_ids[min(shell)] in surface.disks]
-    periodic = [shell for shell in shells if mesh.shell_ids[min(shell)] not in surface.disks]
-    # Both native solvers preprocess the mesh. Degenerate 3D triangles are
-    # unsafe even when the selected UV island itself has a valid outline.
-    native_geometry_safe = bool(len(surface.valid) and np.all(surface.valid))
-    legacy_shells = periodic + [shell for shell in disks if surface.quality(shell, positions)[0]]
-    for shell in legacy_shells if native_geometry_safe else ():
-        # Maya's legacy global solver safely supports periodic UV topology.
-        # This is also the fallback for partial slits; it never adds seams.
-        cmds.unfold(mesh.components(shell), iterations=100, pinSelected=False,
-                    pinUvBorder=False, applyToShell=True, useScale=False,
-                    globalBlend=1., globalMethodBlend=.5)
-    if legacy_shells and native_geometry_safe:
+    # Degenerate 3D triangles are unsafe for Maya's solver even when the
+    # selected UV island itself has a valid outline.
+    if rest and len(surface.valid) and np.all(surface.valid):
+        for shell in rest:
+            # Maya's legacy global solver safely supports periodic UV topology.
+            # This is also the fallback for partial slits; it never adds seams.
+            cmds.unfold(mesh.components(shell), iterations=100, pinSelected=False,
+                        pinUvBorder=False, applyToShell=True, useScale=False,
+                        globalBlend=1., globalMethodBlend=.5)
         legacy = Mesh(mesh.path)
-        for shell in legacy_shells:
+        for shell in rest:
             if _better(surface.quality(shell, legacy.points), surface.quality(shell, positions)):
                 positions.update({i: legacy.points[i] for i in shell})
+        for result in fit_shells(mesh, surface, rest, positions, reseed=False).values():
+            positions.update(result)
         _write(legacy, positions, commit)
-    # Unfold3D preprocesses the whole mesh even for a UV subset. Folded
-    # periodic faces elsewhere on this mesh can crash it while solving caps.
-    unsafe_uvs = any(surface.quality(shell, positions)[0] for shell in shells)
-    if disks and native_geometry_safe and not unsafe_uvs:
-        components = ['{}.map[{}]'.format(mesh.name, i) for shell in disks for i in sorted(shell)]
-        cmds.select(components, replace=True)
-        cmds.u3dUnfold(ite=5, p=0, bi=1, tf=1, ms=1024, rs=0)
-    after = Mesh(mesh.path)
-    rejected = 0
-    for shell in disks:
-        if not _better(surface.quality(shell, after.points), surface.quality(shell, positions)):
-            for i in shell:
-                after.points[i] = positions[i]
-            rejected += 1
-    refined = 0
-    for shell in shells:
-        fitted = surface.refine(shell, after.points)
-        if fitted:
-            after.points.update(fitted); refined += 1
-    _write(Mesh(mesh.path), after.points, commit)
-    return dict(seeded=len(seeded), restored=rejected, legacy=len(periodic), refined=refined)
+    return dict(fitted=len(fitted), seeded=seeded, legacy=len(rest))
 
 
 def _write(mesh, positions, commit):

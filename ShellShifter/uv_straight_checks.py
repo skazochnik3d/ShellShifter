@@ -1,11 +1,13 @@
 """UV validation helpers that select complete shells needing attention."""
 from dataclasses import dataclass
 import math
+import numpy as np
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
 
 HARD_EDGE_OWNER = 'uv_checks_hard_edges'
+_close = []  # Shells just above the limit of the last Find, see select_small_shells.
 
 
 @dataclass(frozen=True)
@@ -43,9 +45,10 @@ class HardEdgeMesh:
 
 def _shell_thickness(mesh, shell):
     """Tessellation-independent band thickness estimate: 2 * area / perimeter."""
+    from uv_straight import _faces_near
     edge_counts = {}
     area = 0.
-    for face in mesh.faces:
+    for face in _faces_near(mesh, shell):
         if not set(face) <= shell:
             continue
         points = [mesh.points[index] for index in face]
@@ -63,6 +66,14 @@ def _shell_thickness(mesh, shell):
     return 2.*area/perimeter if perimeter > 1e-12 else 0.
 
 
+def shell_size(mesh, shell):
+    """Width, height and local thickness of a UV shell in UV units."""
+    u_values = [mesh.points[index][0] for index in shell]
+    v_values = [mesh.points[index][1] for index in shell]
+    return (max(u_values)-min(u_values), max(v_values)-min(v_values),
+            _shell_thickness(mesh, shell))
+
+
 def find_small_shells(minimum_pixels=1.0, texture_size=2048):
     """Find shells with a small bounding side or a locally thin UV face."""
     import uv_straight as uv
@@ -76,23 +87,32 @@ def find_small_shells(minimum_pixels=1.0, texture_size=2048):
     result = []
     for mesh in meshes:
         for shell in mesh.shells():
-            if not shell:
-                continue
-            u_values = [mesh.points[index][0] for index in shell]
-            v_values = [mesh.points[index][1] for index in shell]
-            width = (max(u_values)-min(u_values))*texture_size
-            height = (max(v_values)-min(v_values))*texture_size
-            local_width = _shell_thickness(mesh, shell)*texture_size
+            if not uv._faces_near(mesh, shell):
+                continue  # Loose UV points: no polygon uses them, so there is nothing to fix or pack.
+            width, height, local_width = (value*texture_size for value in shell_size(mesh, shell))
             if min(width, height, local_width) < minimum_pixels:
                 result.append(SmallShell(mesh, tuple(sorted(shell)), width, height,
                                          local_width))
     return result
 
 
+def _members(shells):
+    """Small shells as members of a UV group, one per mesh."""
+    from uv_straight_groups import shell_member
+    owners = {}
+    for shell in shells:
+        owners.setdefault(shell.mesh, set()).add(shell.mesh.shell_ids[shell.uv_ids[0]])
+    return [shell_member(mesh, found) for mesh, found in owners.items()]
+
+
 def select_small_shells(minimum_pixels=1.0, texture_size=2048):
     """Select complete UV shells smaller than the requested pixel threshold."""
+    global _close
     import uv_straight as uv
-    shells = find_small_shells(minimum_pixels, texture_size)
+    found = find_small_shells(float(minimum_pixels)*1.5, texture_size)
+    shells = [shell for shell in found if shell.limiting_size_pixels < minimum_pixels]
+    # The next layout can be smaller than this one, so Fix protects these shells as well.
+    _close = _members(shell for shell in found if shell.limiting_size_pixels >= minimum_pixels)
     components = [shell.mesh.component(index)
                   for shell in shells for index in shell.uv_ids]
     uv.select_uv_shell_components(components)
@@ -100,28 +120,36 @@ def select_small_shells(minimum_pixels=1.0, texture_size=2048):
 
 
 def fix_small_shells(minimum_pixels=1.0, texture_size=2048):
-    """Scale each selected small/thin shell by the smallest factor that brings it to the threshold."""
+    """Scale each selected small/thin shell by the smallest factor that brings it to the threshold.
+    Pack UVs keeps that size: one density for all shells would make them small again."""
     import uv_straight as uv
+    from uv_straight_groups import keep_size
     # A hair above the limit so float rounding cannot leave a shell just under it.
     target = float(minimum_pixels)*1.001
-    plans, skipped = [], 0
+    plans, fixed, skipped = {}, [], 0
     for shell in find_small_shells(minimum_pixels, texture_size):
         limit = shell.limiting_size_pixels
         if limit <= 1e-9:
             skipped += 1  # collapsed to a line or point: scaling cannot give it width
             continue
-        scale = target/limit
         points = [shell.mesh.points[index] for index in shell.uv_ids]
+        # UVs are 32-bit floats: far from 0 their step is coarser than that hair.
+        step = int(texture_size)*float(np.spacing(np.float32(max(abs(value) for point in points for value in point))))
+        scale = (target+2.*step)/limit
         center = (sum(point[0] for point in points)/len(points),
                   sum(point[1] for point in points)/len(points))
-        plans.append((shell.mesh, {index: (center[0]+(shell.mesh.points[index][0]-center[0])*scale,
-                                           center[1]+(shell.mesh.points[index][1]-center[1])*scale)
-                                   for index in shell.uv_ids}))
+        fixed.append(shell)
+        plans.setdefault(shell.mesh, {}).update(
+            {index: (center[0]+(shell.mesh.points[index][0]-center[0])*scale,
+                     center[1]+(shell.mesh.points[index][1]-center[1])*scale)
+             for index in shell.uv_ids})
     if plans:
         with uv._undo('ShellShifter Fix Small Shells'):
-            for mesh, positions in plans:
+            for mesh, positions in plans.items():
                 mesh.write(positions)
-    return len(plans), skipped
+            for members in filter(None, (_members(fixed), _close)):
+                keep_size(members, float(minimum_pixels)/int(texture_size))
+    return len(fixed), skipped
 
 
 def select_zero_area_shells():

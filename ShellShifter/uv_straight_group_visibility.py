@@ -120,7 +120,8 @@ class Visibility(QtCore.QObject):
                 names=set(selected_mesh_shapes())
                 # Retain hidden members when selection moves away, so returning
                 # to them never briefly resurrects the hidden UV charts.
-                for group in hidden:names.update(path.fullPathName() for path,member in groups.paths(group))
+                topologies={}
+                for group in hidden:names.update(path.fullPathName() for path,member in groups.paths(group,topologies))
                 state=[groups.fingerprint(),tuple(sorted(names)),tuple(sorted(self.editors.items()))]
                 desired={}
                 for name in sorted(names):

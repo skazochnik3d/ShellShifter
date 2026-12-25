@@ -131,7 +131,10 @@ def matched_groups(surfaces, groups, ratio=.8, grid=512):
                 need=ratio*max(areas[i],areas[j])
                 # The common area is at most the smaller shell and the common box.
                 common=np.minimum(boxes[i][1],boxes[j][1])-np.maximum(boxes[i][0],boxes[j][0])
-                if min(areas[i],areas[j])<need or np.prod(np.maximum(common,0.))<need:continue
+                common=np.prod(np.maximum(common,0.))
+                if min(areas[i],areas[j])<need or common<need:continue
+                # Shells thinner than a scanline measure zero: compare their boxes instead.
+                if need==0. and common<ratio*max(np.prod(high-low) for low,high in (boxes[i],boxes[j])):continue
                 same=local[i].shape==local[j].shape and np.array_equal(local[i],local[j])
                 if same or areas[i]+areas[j]-area(np.concatenate((local[i],local[j])))>=need:
                     parents[root(i)]=root(j)

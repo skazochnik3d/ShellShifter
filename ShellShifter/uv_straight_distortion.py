@@ -62,7 +62,8 @@ class DistortionMesh:
         self.uv_set = self.fn.currentUVSetName()
         u, v = self.fn.getUVs(self.uv_set)
         self.points = dict(enumerate(zip(u, v)))
-        _, self.shell_ids = self.fn.getUvShellsIds(self.uv_set)
+        from uv_straight_groups import uv_shells
+        _, self.shell_ids = uv_shells(self.fn, self.uv_set)
         self.selected = set()
         self.explicit_selected = set()
         self.faces = []

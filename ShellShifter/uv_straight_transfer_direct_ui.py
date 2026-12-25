@@ -1,10 +1,8 @@
 """Switch between saved UV snapshots and explicit Source/Target transfer."""
-import math
 from PySide6 import QtCore,QtWidgets
 import maya.cmds as cmds
 from shiboken6 import isValid
-from uv_straight_transfer_ui import TransferControls,run,PREFIX,preparation_progress
-from uv_straight_transfer_models import TransferSettings
+from uv_straight_transfer_ui import TransferControls,input_signs,run,PREFIX,preparation_progress
 import uv_straight_transfer_direct as direct
 
 
@@ -90,8 +88,7 @@ class DirectTransferControls(TransferControls):
                   if tree.topLevelItem(i).data(0,ACTIVE_ROLE)]
         try:
             if len(self.endpoints)!=2:raise ValueError('Pick Source and Target first.')
-            settings=TransferSettings(c['Width'].value(),c['Height'].value(),c['InputSign'].currentData(),c['OutputSign'].currentData(),
-                                      bool(c['InputRG'].currentData()),bool(c['OutputRG'].currentData()),math.ceil(self.spacing.value()),4,output_bit_depth=0)
+            settings=self.transfer_settings()
             directory=c['Directory'].text();cmds.optionVar(stringValue=(PREFIX+'Directory',directory))
             source,target=self.endpoints['source'].copy(),self.endpoints['target'].copy()
             source_uv=self.endpoint_controls['source'][1].currentText();target_uv=self.endpoint_controls['target'][1].currentText()
@@ -99,7 +96,7 @@ class DirectTransferControls(TransferControls):
             if isValid(self.panel) and result:
                 count=sum(row.get('connected',False) for row in result['materials'])
                 self.refresh()
-                self.status.setText('Transferred {} materials to Target.{}\n{}'.format(count,' Check warnings.' if result.get('warnings') else '',result['directory']))
+                self.status.setText('Transferred {} materials to Target.{}{}\n{}'.format(count,' Check warnings.' if result.get('warnings') else '',input_signs(result,settings),result['directory']))
             return result
         except Exception as error:
             if isValid(self.panel):self.status.setText(str(error))

@@ -262,7 +262,8 @@ def read_steps(shapes=None):
             if not len(u):
                 skipped.append((shape,'No UVs in the current UV set'))
                 continue
-            _,shell_ids = fn.getUvShellsIds(uv_set)
+            from uv_straight_groups import uv_shells
+            _,shell_ids = uv_shells(fn,uv_set)
             counts,ids = fn.getAssignedUVs(uv_set)
             vertex_counts,vertices = fn.getVertices()
             points = np.column_stack((u,v))

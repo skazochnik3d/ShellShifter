@@ -1,4 +1,5 @@
 """Pure-data packing search state. No scene or widget access."""
+import math
 import time
 from functools import wraps
 
@@ -34,13 +35,19 @@ class StageExpired(Exception):
     pass
 
 
+def _rank(plan):
+    """Larger shells first, then a lower and a narrower layout, then tighter Shell Groups."""
+    height,width=plan.get('bounds',(0.,0.))
+    return plan['scale'],-height,-width,-plan.get('pack_group_spread',0.)
+
+
 def _diverse_seeds(pool, target_size, limit=4):
     """Keep the strongest seed and spatially different near-best layouts.
 
     Sample fixed group IDs, not insertion order. Work is bounded even for
     thousands of shells; this changes search seeds, never the accepted best.
     """
-    ranked=sorted(pool,key=lambda p:(p['scale'],-p.get('pack_group_spread',0.)),reverse=True)
+    ranked=sorted(pool,key=_rank,reverse=True)
     if len(ranked)<=limit:return ranked
     floor=ranked[0]['scale']*.998
     eligible=[p for p in ranked if p['scale']>=floor]
@@ -89,6 +96,9 @@ class SearchMonitor:
         self.started_rounds = self.aborted_rounds = 0
         self.full_layouts = self.improvements = 0
         self.best = None
+        # Keep Texel Groups: scale 1 is the set density; (margin, grid) turns on the layout bounds.
+        self.max_scale = float('inf')
+        self.compact = None
         self.default_turns = None
         self.last_update = 0.
         self.stopped = False
@@ -137,6 +147,8 @@ class SearchMonitor:
             self.last_update = now
             self.callback(dict(phase=phase, done=done, total=total, iteration=self.iteration,
                                free_percent=None if self.best is None else self.best['free_percent'],
+                               texel_share=self.texel_share(),
+                               bounds_percent=None if self.best is None else self.best.get('bounds_percent'),
                                elapsed=now-self.started, seconds=self.seconds,
                                iteration_limit=self.iteration_limit,
                                precision=self.precision,engine=self.engine,parallel=self.parallel,
@@ -167,8 +179,12 @@ class SearchMonitor:
 
     def abort_round(self):self.aborted_rounds+=1
 
+    def texel_share(self):
+        """Keep Texel Groups: reached part of the set density."""
+        return None if self.best is None or self.max_scale==float('inf') else self.best['scale']
+
     def statistics(self):
-        return dict(cpu_workers=self.cpu_workers,cpu_iterations=self.cpu_iterations,
+        return dict(texel_share=self.texel_share(),cpu_workers=self.cpu_workers,cpu_iterations=self.cpu_iterations,
                     cpu_layouts=self.cpu_layouts,cpu_improvements=self.cpu_improvements,
                     iterations=self.iteration,attempts=self.attempts,
                     iteration_limit=self.iteration_limit,iteration_limit_reached=self.iteration_limit_reached,
@@ -205,6 +221,13 @@ class SearchMonitor:
             # Orientation is a statistic, not a reason to reject a denser fit.
             candidate['long_shells']=len(self.horizontal_axes)
             candidate['horizontal_long']=horizontal
+        if self.compact:
+            margin,grid=self.compact
+            # Height and width up to the far shells with their margin, in whole cells.
+            candidate['bounds']=tuple(math.ceil((margin+max(
+                point[axis]+self.pack_boxes[i][(axis+int(candidate['turns'][i]))%2]*scale
+                for i,point in positions.items()))*grid-1e-6)/grid for axis in (1,0))
+            candidate['bounds_percent']=100.*candidate['bounds'][0]*candidate['bounds'][1]/self.target_area
         candidate['precision']=self.precision
         candidate['order']=tuple(order if order is not None else positions)
         candidate['objective']=objective
@@ -217,8 +240,7 @@ class SearchMonitor:
                    for p in self.pool):
             self.pool.append(candidate)
             self.pool=_diverse_seeds(self.pool,self.target_size)
-        if self.best is not None and (scale<self.best['scale'] or
-                (scale==self.best['scale'] and candidate.get('pack_group_spread',0.)>=self.best.get('pack_group_spread',0.))):return True
+        if self.best is not None and _rank(candidate)<=_rank(self.best):return True
         self.best=candidate
         self.improvements+=1
         if notify:self.update('Better layout found', force=True)

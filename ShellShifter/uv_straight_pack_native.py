@@ -107,12 +107,12 @@ def groups(items,threads,progress=None):
     a,b,c=points[:,0],points[:,1],points[:,2]
     areas=np.abs((b[:,0]-a[:,0])*(c[:,1]-a[:,1])-(b[:,1]-a[:,1])*(c[:,0]-a[:,0]))*.5
     cuts=offsets.tolist();scales=[];largest=[];bounds=[0];at=0
-    for sources,norms,target_ids,normalize_density,*options in items:
+    for sources,norms,target_ids,normalize_density in items:
         first=at;at+=len(sources)
         # Sum as the Python versions do, so scales match to the last bit.
         total=(lambda v:float(np.sum(v))) if cuts[at]-cuts[first]>=2048 else (lambda v:sum(v.tolist()))
         mapped=[total(areas[cuts[i]:cuts[i+1]]) for i in range(first,at)]
-        scales.append(density_scale(mapped,norms,target_ids,normalize_density,bool(options and options[0])))
+        scales.append(density_scale(mapped,norms,target_ids,normalize_density))
         largest.append(max(mapped));bounds.append(cuts[at])
     count=len(items);starts=np.array(bounds,np.int64);scale=np.array(scales,np.float64)
     stacked=np.array([len(item[0])>1 for item in items],np.uint8)

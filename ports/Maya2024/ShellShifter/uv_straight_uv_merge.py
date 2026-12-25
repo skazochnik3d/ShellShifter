@@ -1,5 +1,6 @@
 """Merge usable UV shells into a named destination and preserve tagged sets."""
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 import hashlib
 import json
 import uuid
@@ -9,6 +10,9 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 from uv_straight_uv_sets import Geometry, uv_data, matches, ATTRS, DEFAULT_LIMIT
 from uv_straight_move_overlaps import _mesh_fn, _selected_mesh_shapes
+
+# Mean distortion of a shell that was never unwrapped: about half of it is collapsed or stretched beyond use.
+JUNK = 100.
 
 
 @dataclass(frozen=True)
@@ -20,6 +24,7 @@ class Shell:
     worst: float = float('inf')
     boundary_angle: float = 45.
     reason: str = ''
+    fit: float = 0.  # 1 without distortion, near 0 when collapsed
 
     def good(self, limit):
         return not self.reason and self.mean <= limit + 1e-5
@@ -83,11 +88,20 @@ def face_corners(geometry, data):
     return result, valid
 
 
+def mesh_parts(geometry):
+    """Label every face with the separate piece of the mesh it belongs to: the lowest vertex of that piece."""
+    first = geometry.vertices[np.r_[0, np.cumsum(geometry.counts)[:-1]]]
+    a, b = np.repeat(first, geometry.counts), geometry.vertices
+    from uv_straight_groups import lowest_linked
+    return lowest_linked(a, b, b.max()+1)[first]
+
+
 def analyse_shells(fn, geometry, name, data, corners, mapped):
     uv, counts, ids = data
     if not np.any(mapped):
         return ()
-    shell_count, uv_shells = fn.getUvShellsIds(name)
+    import uv_straight_groups as groups
+    shell_count, uv_shells = groups.uv_shells(fn, name)
     uv_shells = np.asarray(uv_shells, dtype=np.int32)
     face_starts = np.r_[0, np.cumsum(geometry.counts)[:-1]]
     face_shells = np.full(len(mapped), -1, dtype=np.int32)
@@ -115,12 +129,16 @@ def analyse_shells(fn, geometry, name, data, corners, mapped):
     low = determinant/np.maximum(high, 1e-30)
     weights = geometry.area[valid]
     area = np.bincount(tri_shells, weights=weights, minlength=shell_count)
-    logs = np.bincount(tri_shells, weights=weights*.5*np.log(np.maximum(low*high, 1e-300)), minlength=shell_count)
-    neutral = np.exp(logs/np.maximum(area, 1e-30))
+    # A collapsed triangle has no scale, so it must not shift the scale of its whole shell.
+    sound = weights*~collapsed
+    logs = np.bincount(tri_shells, weights=sound*.5*np.log(np.maximum(low*high, 1e-300)), minlength=shell_count)
+    neutral = np.exp(logs/np.maximum(np.bincount(tri_shells, weights=sound, minlength=shell_count), 1e-30))
     deviation = np.max(np.abs(np.log(np.maximum(np.column_stack((low, high)), 1e-300)/
                                     np.maximum(neutral[tri_shells, None], 1e-300))), axis=1)
     distortion = np.expm1(np.minimum(deviation, 700))*100
-    means = np.bincount(tri_shells, weights=weights*distortion, minlength=shell_count)/np.maximum(area, 1e-30)
+    # Bounded per triangle, so that a few collapsed ones do not make a finished shell look like junk.
+    means = np.bincount(tri_shells, weights=weights*np.minimum(distortion, 2*JUNK), minlength=shell_count)/np.maximum(area, 1e-30)
+    fits = np.bincount(tri_shells, weights=weights/(1+distortion), minlength=shell_count)/np.maximum(area, 1e-30)
     worst = np.zeros(shell_count)
     np.maximum.at(worst, tri_shells, distortion)
     # Compute boundary alignment once per set, then aggregate by UV shell.
@@ -149,7 +167,7 @@ def analyse_shells(fn, geometry, name, data, corners, mapped):
         reason = ('Folded UV shell' if folded[shell] else 'Collapsed UV triangles' if bad[shell]
                   else 'No measurable mesh area' if area[shell] <= 0 else '')
         shells.append(Shell(name, shell, group, float(means[shell]), float(worst[shell]),
-                            float(angles[shell]), reason))
+                            float(angles[shell]), reason, float(fits[shell])))
     return tuple(shells)
 
 
@@ -169,21 +187,25 @@ def snapshot(shape):
     return fn, geometry, data, metadata, digest.hexdigest()
 
 
-def merge_metadata(raw, remaps, face_sources, output, destination='map1', protected=('map1',)):
+def merge_metadata(raw, remaps, face_sources, output, fn, destination='map1', protected=('map1',)):
     result = {}
     for attr, text in raw.items():
         old = json.loads(text or '{}')
         if attr == 'uvStraightConstraints':
+            from uv_straight import Mesh, _mark_entry, _marks
             groups = []
             for name, mapping in remaps.items():
-                for group in old.get(name, {}).get('groups', []):
+                # As the plugin shows them: after a UV edit the saved numbers follow their corners or mean nothing.
+                pinned = old.get(name, {}).get('groups')
+                for group in _marks(Mesh(fn.dagPath(), build_edges=False, uv_set=name)) if pinned else ():
                     if all(int(index) in mapping for index in group['ids']):
                         groups.append(dict(group, ids=[mapping[int(index)] for index in group['ids']]))
             uv, counts, ids = output
             starts = np.r_[0, np.cumsum(counts)[:-1]]
             faces = [tuple(ids[start:start+count].tolist()) for start, count in zip(starts, counts) if count]
-            topology = hashlib.sha256(json.dumps([len(uv), faces]).encode()).hexdigest()
-            result[attr] = {destination: {'topology': topology, 'groups': groups, 'format': 2}} if groups else {}
+            vertices = [tuple(fn.getPolygonVertices(face)) for face, count in enumerate(counts) if count]
+            merged = SimpleNamespace(points=uv, faces=faces, face_vertices=vertices, fn=fn)
+            result[attr] = {destination: _mark_entry(merged, groups)} if groups else {}
         else:
             originals = []
             for name, entries in old.items():
@@ -226,25 +248,34 @@ def analyse_mesh(shape, filters='', limit=DEFAULT_LIMIT, keep=None):
         # Every set is inspected. Previously saved source-name filters must not
         # hide a good shell and then delete its only layout during cleanup.
         shells.extend(analyse_shells(fn, geometry, name, arrays, corners[name], mapped[name]))
-    eligible = sorted((shell for shell in shells if shell.good(limit)),
-                      key=lambda shell: (round(shell.mean, 3), bool(filters.strip()) and not matches(shell.name, filters),
-                                         round(shell.boundary_angle, 3),
-                                         round(shell.worst, 3), shell.name != destination, shell.name, shell.shell))
+    # How well each set lays out each separate piece of the mesh. The destination counts double:
+    # another set must be clearly better to replace its shells and their pins.
+    parts = mesh_parts(geometry) if shells else ()
+    worth = {}
+    for shell in shells:
+        key = shell.name, parts[shell.faces[0]]
+        worth[key] = worth.get(key, 0.)+len(shell.faces)*shell.fit*(1+(shell.name == destination))
+
+    def order(shell):
+        if shell.good(limit):
+            return (0, round(shell.mean, 3), bool(filters.strip()) and not matches(shell.name, filters),
+                    round(shell.boundary_angle, 3), round(shell.worst, 3), shell.name != destination, shell.name, shell.shell)
+        # Extra sets are deleted, so every other shell must be kept too. The set with the best layout goes first as
+        # a whole, or stray pieces of another set would cut up its shells. Junk is next, protected sets are last.
+        rank = 3 if shell.name in protected[1:] else 1+(shell.mean >= JUNK)
+        return (rank, -round(worth[shell.name, parts[shell.faces[0]]], 3), shell.name != destination,
+                round(shell.mean, 3), shell.name, shell.shell)
+
     owner = np.full(len(geometry.counts), '', dtype=object)
-    chosen = 0
-    for shell in eligible:
+    chosen = kept = 0
+    for shell in sorted(shells, key=order):
         faces = shell.faces[owner[shell.faces] == '']
         if len(faces):
             owner[faces] = shell.name
             chosen += 1
+            if shell.name == destination and not shell.good(limit):
+                kept += len(faces)
     recovered = int(np.count_nonzero((owner != '') & (owner != destination)))
-    # Retain existing destination UVs on faces with no eligible source.
-    # Without that set, such faces are explicitly reported as unmapped.
-    kept = 0
-    if destination in data:
-        retain = (owner == '') & mapped[destination]
-        kept = int(np.count_nonzero(retain))
-        owner[retain] = destination
     counts = np.where(owner != '', geometry.counts, 0).astype(np.int32)
     target_faces = np.repeat(np.arange(len(owner)), geometry.counts)
     packed_ids = np.full(len(geometry.vertices), -1, dtype=np.int32)
@@ -267,15 +298,15 @@ def analyse_mesh(shape, filters='', limit=DEFAULT_LIMIT, keep=None):
     unmapped = int(np.count_nonzero(owner == ''))
     delete_sets = tuple(name for name in data if name not in protected)
     source = ', '.join(name for name in data if name != destination and name in remaps)
-    reason = 'Merge {} low-distortion shells into {}; remove {} extra sets.'.format(chosen, destination, len(delete_sets))
+    reason = 'Merge {} shells into {}; remove {} extra sets.'.format(chosen, destination, len(delete_sets))
     if kept:
         reason += ' Keep existing {} UVs on {} other faces.'.format(destination, kept)
     if unmapped:
-        reason += ' {} faces have no qualifying layout and will remain unmapped.'.format(unmapped)
+        reason += ' {} faces have no UVs in any set and will remain unmapped.'.format(unmapped)
     settings = (filters, limit) if keep is None else (filters, limit, protected)
     return Result(shape, identity, digest, tuple(shells), source, reason, delete_sets, destination not in data,
                   chosen, recovered, kept, unmapped, output,
-                  merge_metadata(raw_metadata, remaps, owner, output, destination, protected), settings,
+                  merge_metadata(raw_metadata, remaps, owner, output, fn, destination, protected), settings,
                   destination, protected)
 
 

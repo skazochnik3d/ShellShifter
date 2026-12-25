@@ -98,7 +98,8 @@ def capture(path,uv_set):
         n=normals[corner];axis=np.eye(3)[int(np.argmin(np.abs(n)))];tangents[corner]=np.cross(axis,n)
         bitangents[corner]=np.cross(n,tangents[corner])
     frames=frames_from_axes(tangents,bitangents,normals)
-    shells,shell_ids=fn.getUvShellsIds(uv_set)
+    from uv_straight_groups import uv_shells
+    shells,shell_ids=uv_shells(fn,uv_set)
     uv=UvSetSnapshot(uv_set,uvs,assigned,corners,np.asarray(shell_ids,dtype=np.int32),shells)
     return MeshSnapshot(path,fn.uuid().asString(),points,counts,vertices,tri_faces,tri_corners,
                         normals.astype(np.float32),frames,uv,digest(counts,vertices),digest(points),

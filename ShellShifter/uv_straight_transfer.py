@@ -15,13 +15,20 @@ from uv_straight_transfer_codec import encode_normals
 from uv_straight_transfer_images import MImageBackend,image_bit_depth
 from uv_straight_transfer_udim import output_path
 
+# Maya 2026 swaps the bytes of 16-bit PSD files, so its materials show wrong values.
+PSD16_BROKEN=str(cmds.about(version=True)).startswith('2026')
+
 
 class RawImageBackend(MImageBackend):
     """Straight RGBA image IO also preserves RGB where alpha is zero."""
     def read_tile(self,path,udim=1001):
         from PySide6 import QtGui
         from uv_straight_transfer_models import ImageTile
-        depth=image_bit_depth(path);image=QtGui.QImage(str(path))
+        depth=image_bit_depth(path)
+        if Path(path).suffix.lower()=='.psd':
+            from uv_straight_transfer_images import read_psd
+            return ImageTile(udim,read_psd(path),str(path),depth)
+        image=QtGui.QImage(str(path))
         if image.isNull():
             if depth==16:raise ValueError('Could not read the 16-bit texture without precision loss: '+str(path))
             return super().read_tile(path,udim)
@@ -36,6 +43,9 @@ class RawImageBackend(MImageBackend):
 
     def write(self,path,pixels,*,bit_depth=8):
         if bit_depth not in (8,16):raise ValueError('Output depth must be 8 or 16 bits.')
+        if Path(path).suffix.lower()=='.psd':
+            from uv_straight_transfer_images import write_psd
+            return write_psd(path,pixels,bit_depth)
         if Path(path).suffix.lower()!='.png':
             if bit_depth==16:raise ValueError('Use PNG for 16-bit output.')
             return super().write(path,pixels)
@@ -272,6 +282,32 @@ def plan(prepared,progress=None,cancel=None,backend=None,*,gpu=True):
         if engine is not None:engine.close()
 
 
+def estimate_green_sign(images):
+    """Compare mixed height derivatives in top-down image coordinates.
+    Abstain for low detail, inconsistent scales or conflicting UDIMs.
+    """
+    votes = set()
+    for tile in images.tiles.values():
+        x, y = tile.pixels[..., 0], tile.pixels[..., 1]
+        if min(x.shape) < 16:
+            continue
+        stride = max(1, max(x.shape)//1024)
+        scores = []
+        for d in (1, 2, 4):
+            dx = y[d:-d:stride, 2*d::stride] - y[d:-d:stride, :-2*d:stride]
+            dy = x[2*d::stride, d:-d:stride] - x[:-2*d:stride, d:-d:stride]
+            plus = float(np.mean(np.abs(dx + dy)))
+            minus = float(np.mean(np.abs(dx - dy)))
+            if plus + minus > .001:
+                scores.append((minus - plus)/(minus + plus))
+        if len(scores) >= 2:
+            if min(scores) > .12:
+                votes.add(1)
+            elif max(scores) < -.12:
+                votes.add(-1)
+    return votes.pop() if len(votes) == 1 else None
+
+
 def _plan_texture(prepared,job,texture,file_index,backend,engine,compute,progress,check,cancelled,written,bound):
     from uv_straight_pack_gpu import GPUUnavailable
     settings=prepared['settings'];src=job.get('source_by_file',{}).get(texture['uuid'],job['source']);dst=job['target']
@@ -280,7 +316,17 @@ def _plan_texture(prepared,job,texture,file_index,backend,engine,compute,progres
     check()
     if progress:progress(dict(phase='Reading '+texture['node'],material=job['name'],done=file_index,total=len(job.get('textures',job['graph']['files']))))
     started=time.perf_counter();images=backend.read(texture['path']);read_seconds=time.perf_counter()-started
+    estimated=None
+    if texture['is_normal'] and settings.auto_input_sign:
+        from dataclasses import replace
+        estimated=estimate_green_sign(images)
+        if estimated is not None:
+            settings=replace(settings,input_green_sign=estimated)
+    if settings.output_format not in ('png','psd'):
+        raise ValueError('Choose PNG or PSD output')
     output_depth=settings.output_bit_depth or max(tile.bit_depth for tile in images.tiles.values())
+    if PSD16_BROKEN and settings.output_format=='psd' and output_depth==16:
+        raise ValueError('Maya 2026 reads 16-bit PSD files incorrectly. Choose PNG output for this map: '+texture['path'])
     if texture['tiling']==0:
         images=ImageSet(images.tiles, repeat=True)
     last_progress=[0.]
@@ -301,7 +347,7 @@ def _plan_texture(prepared,job,texture,file_index,backend,engine,compute,progres
         raster=(rasterize_transfer if texture['is_normal'] else rasterize_color_transfer)(
             src,dst,mapping,images,settings,progress=update,cancelled=cancelled,allow_conflicts=True)
     raster_seconds=time.perf_counter()-started
-    if progress:progress(dict(phase='Writing PNG: '+texture['node'],material=job['name']))
+    if progress:progress(dict(phase='Writing '+settings.output_format.upper()+': '+texture['node'],material=job['name']))
     started=time.perf_counter()
     safe=lambda value:re.sub(r'[^\w.-]+','_',value,flags=re.UNICODE).strip('._') or 'texture'
     folder=Path(prepared['directory'])
@@ -309,9 +355,9 @@ def _plan_texture(prepared,job,texture,file_index,backend,engine,compute,progres
     original=Path(texture['path']).stem.replace('<UDIM>','').rstrip('._')
     original=re.sub(r'__SS_\d{8}_\d{6}_[a-f0-9]{8}(?:_[a-f0-9]{8}){1,2}(?:_Maya)?$','',original,flags=re.IGNORECASE)
     base=safe(original)[:80]+'__SS_'+prepared['run_id']+'_'+job['uuid'][:8]+'_'+texture['uuid'][:8]
-    pattern=str(folder/(base+('.<UDIM>' if use_udim else '')+'.png'))
+    pattern=str(folder/(base+('.<UDIM>' if use_udim else '')+'.'+settings.output_format))
     companion=texture['is_normal'] and (settings.input_green_sign!=settings.output_green_sign or settings.input_bc5!=settings.output_bc5)
-    linked_pattern=str(folder/(base+'_Maya'+('.<UDIM>' if use_udim else '')+'.png')) if companion else pattern
+    linked_pattern=str(folder/(base+'_Maya'+('.<UDIM>' if use_udim else '')+'.'+settings.output_format)) if companion else pattern
     for udim,item in sorted(raster.items()):
         check()
         pixels=encode_normals(item.vectors,green_sign=settings.output_green_sign,bc5=settings.output_bc5) if texture['is_normal'] else item.pixels
@@ -326,6 +372,9 @@ def _plan_texture(prepared,job,texture,file_index,backend,engine,compute,progres
             backend.write(path,compatible,bit_depth=output_depth)
     output=dict(path=linked_pattern,export_path=pattern,udim=use_udim,files=written,
                                  normal=texture['is_normal'],source=texture['path'],companion=companion,bit_depth=output_depth)
+    if texture['is_normal']:
+        output.update(input_green_sign=settings.input_green_sign, estimated_green_sign=estimated,
+                      maya_green_sign=settings.input_green_sign)
     output['overlap_conflicts']=[]
     for udim,item in sorted(raster.items()):
         count=int(np.count_nonzero(item.conflicts))

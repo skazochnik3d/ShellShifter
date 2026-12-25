@@ -81,7 +81,7 @@ class PackingProgress(QtWidgets.QDialog):
         self.iterations = MessageLabel('Iterations: 0')
         self.iterations.setToolTip('GPU: completed search cycles; one GPU batch counts once. CPU: completed independent trials. The two counters are shown separately.')
         self.layouts = MessageLabel('Layouts: 0 · Improvements: 0')
-        self.layouts.setToolTip('Total complete layouts from GPU and CPU. Improvements count changes to their shared best result, including accepted CPU improvements once.')
+        self.layouts.setToolTip('Total complete layouts from GPU and CPU. Improvements count changes to their shared best result, including accepted CPU improvements once.\nWith Keep Texel Groups, Texel is the reached share of the set density. When it is reached, the search continues for a more compact layout: Layout bounds is its share of the UV area.')
         stats = QtWidgets.QHBoxLayout()
         stats.addWidget(self.free,1); stats.addWidget(self.iterations)
         self.elapsed = MessageLabel('Elapsed: 0.0 s')
@@ -154,8 +154,13 @@ class PackingProgress(QtWidgets.QDialog):
         if state.get('cpu_workers'):
             iterations+=' · CPU: {}'.format(state.get('cpu_iterations',0))
         self.iterations.setText(iterations)
-        self.layouts.setText('Layouts: {} · Improvements: {}'.format(
-            state.get('full_layouts',0)+state.get('cpu_layouts',0),state.get('improvements',0)))
+        layouts='Layouts: {} · Improvements: {}'.format(
+            state.get('full_layouts',0)+state.get('cpu_layouts',0),state.get('improvements',0))
+        share=state.get('texel_share')
+        if share is not None and share<1.:layouts+=' · Texel: {:.1f}%'.format(share*100.)
+        elif share is not None and state.get('bounds_percent') is not None:
+            layouts+=' · Layout bounds: {:.1f}%'.format(state['bounds_percent'])
+        self.layouts.setText(layouts)
         self.engine.setText(engine)
 
     @QtCore.Slot(dict)

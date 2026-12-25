@@ -263,6 +263,20 @@ def build_packing_controls(window, layout, button):
                 status.setText(status.text()+' · grid {}'.format(result['precision']))
             if result.get('engine'):
                 status.setText(status.text()+' · '+result['engine'])
+            share=result.get('texel_share')
+            if share is not None:
+                status.setText(status.text()+(
+                    '\nTexel Groups did not fit. All shells reduced evenly to {:.4g}%.'.format(min(99.99,share*100.))
+                    if share<1. else '\nTexel Groups kept'))
+                if share>=1. and result.get('bounds_percent') is not None:
+                    status.setText(status.text()+' · layout bounds {:.1f}%'.format(result['bounds_percent']))
+            if result.get('texel_groups'):
+                status.setText('\n'.join([status.text(),'Texel Groups, set → packed:',*(
+                    '{}: {:g} → {:g} px/unit'.format(*group) for group in result['texel_groups'])]))
+            if result.get('lost_groups'):
+                lost=['{} ({})'.format(mesh,', '.join(groups)) for mesh,groups in result['lost_groups']]
+                status.setText(status.text()+'\nPacked without their groups because the mesh was edited: {}. Add these shells to the groups again.'.format(
+                    ', '.join(lost[:10])+(', …' if len(lost)>10 else '')))
         status.show()
         return result
     controls['button'] = button('Pack UVs', lambda: perform(), commands_layout)

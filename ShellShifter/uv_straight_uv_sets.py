@@ -124,7 +124,8 @@ def quality(fn, geometry, name, data):
         return Quality(name, reason='Non-finite coordinates')
     if not len(geometry.corners) or not np.any(geometry.valid):
         return Quality(name, reason='Degenerate mesh triangles')
-    _, shell_ids = fn.getUvShellsIds(name)
+    from uv_straight_groups import uv_shells
+    _, shell_ids = uv_shells(fn, name)
     shell_ids = np.asarray(shell_ids, dtype=np.int32)
     # A zero-area 3D triangle has no stretch metric. It must not disqualify
     # the UV layout of all other faces on an otherwise usable mesh.

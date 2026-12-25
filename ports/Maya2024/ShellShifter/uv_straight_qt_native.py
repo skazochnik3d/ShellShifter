@@ -126,7 +126,8 @@ class LivePayload:
                 self.point_signatures.append(None)
             self.entries.append((mesh, tuple(counts), tuple(ids),
                                  uv._mark_data(mesh), build_payload([indexed]) if indexed else [], faces))
-            marked = {i for group in uv._marks(mesh) for i in group['ids']}
+            # Distortion never shows guides, and its light mesh cannot follow them.
+            marked = {i for group in (uv._marks(mesh) if indexed else []) for i in group['ids']}
             self.marked_ids.append(frozenset(marked))
             self.selected_ids.append(tuple(sorted(marked & mesh.explicit_selected)))
 
@@ -876,7 +877,7 @@ class QtAnnotations(QtCore.QObject):
 
     def _load_viewport_plugin(self):
         name = 'uv_straight_live_draw_plugin'
-        expected = '1.4.265.2'
+        expected = '1.4.265.4'
         from uv_straight_native import _no_undo
         loaded = cmds.pluginInfo(name, query=True, loaded=True)
         if loaded and cmds.pluginInfo(name, query=True, version=True) != expected:
@@ -1066,7 +1067,7 @@ class QtAnnotations(QtCore.QObject):
         shapes = set(only or [])
         if only is None:
             if self.viewport_recovery_pending:
-                shapes.update(cmds.ls('*.{}'.format(attr), objectsOnly=True, long=True) or [])
+                shapes.update(cmds.ls('*.{}'.format(attr), objectsOnly=True, long=True, recursive=True) or [])
                 self._drop_orphan_preview_sets(attr)
                 self.viewport_recovery_pending = False
             shapes.update(self.viewport_color_shapes)
@@ -1428,7 +1429,8 @@ class QtAnnotations(QtCore.QObject):
         panels = set(cmds.getPanel(type='modelPanel') or [])
         for panel in list(self.model_overlays):
             overlay = self.model_overlays[panel]
-            if panel not in panels or not isValid(overlay) or not isValid(overlay.viewport):
+            if (panel not in panels or not isValid(overlay) or not isValid(overlay.viewport) or
+                    (overlay.closing and overlay.viewport.isVisible())):
                 self._remove_model_overlay(panel)
         for panel in panels:
             try:
@@ -1522,7 +1524,8 @@ class QtAnnotations(QtCore.QObject):
                 self.force_viewport_color = True
                 self.changes.invalidate()
             for editor, layer in list(self.editors.items()):
-                if editor not in editors or not isValid(layer) or not isValid(layer.viewport):
+                if (editor not in editors or not isValid(layer) or not isValid(layer.viewport) or
+                        (layer.closing and layer.viewport.isVisible())):  # Its window survived a Close.
                     self._remove(editor)
             # Cheap fallback for selection changes missed by Maya callbacks.
             # Do not flatten components or walk mesh topology while idle.
@@ -1537,6 +1540,7 @@ class QtAnnotations(QtCore.QObject):
             if self.changes.dirty or (self.distortion_pending and
                                       self.distortion_clock.elapsed() >= self.distortion_interval):
                 if self.changes.scope_dirty:
+                    self.live_viewport_preview.selected = None
                     self.scope_shapes, self.scope_paths = selected_mesh_shapes(with_paths=True) if (
                         self.distortion_enabled or self.pins_enabled or self.picker_active) else ((), [])
                     self.scope_watch = {}

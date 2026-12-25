@@ -118,10 +118,11 @@ class TilePicker(QtCore.QObject):
         if self.finishing or self.finished:return
         if self.viewport is None or not isValid(self.viewport):self.finish(restore_tool=True);return
         try:
+            from uv_straight_overlay import host_windows
             bounds=self.bounds();tile=self.current_tile()
             self.overlay.setGeometry(QtCore.QRect(self.viewport.mapToGlobal(QtCore.QPoint()),self.viewport.size()))
             self.overlay.bounds=bounds;self.overlay.tile=tile
-            self.overlay.setVisible(tile is not None and self.viewport.isVisible() and not self.viewport.window().isMinimized())
+            self.overlay.setVisible(tile is not None and self.viewport.isVisible() and not any(window.isMinimized() for window in host_windows(self.viewport)))
             self.overlay.update()
         except (RuntimeError,ValueError):self.overlay.hide()
 

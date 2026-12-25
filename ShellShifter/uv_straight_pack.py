@@ -54,7 +54,7 @@ def layout_boxes(boxes, gap, margin, monitor=None, target_size=(1.,1.)):
     placed = _shelves(boxes, order, low, extent, gap, monitor)
     if placed is None:
         raise ValueError('Cannot fit shells with the requested pixel spacing. Reduce spacing or increase texture size.')
-    high = scale_limit(boxes,target_size,margin)
+    high = scale_limit(boxes,target_size,margin,cap=getattr(monitor,'max_scale',math.inf))
     candidate = _shelves(boxes, order, high, extent, gap, monitor)
     if candidate is not None:
         low, placed = high, candidate
@@ -219,7 +219,7 @@ def layout_rectangles(boxes, gap, margin, rotate=False, obstacles=(), monitor=No
             placed = {i: (x-margin, y-margin) for i, (x, y) in placed.items()}
         except ValueError:
             pass
-    high = scale_limit(boxes,target_size,margin,rotate)
+    high = scale_limit(boxes,target_size,margin,rotate,cap=getattr(monitor,'max_scale',math.inf))
     candidate = _rectangles(boxes, order, high, extent, gap, rotate, padded_obstacles, monitor)
     if candidate is not None and high >= low:
         low, (placed, turns) = high, candidate
@@ -362,6 +362,57 @@ def _shell_triangles(mesh):
 def _triangle_area(triangle):
     a,b,c = triangle
     return abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]))*.5
+
+
+def _keep_small(data,members,records,assignments,rigid):
+    """Shells enlarged by Fix Small / Thin Shells enter the layout as large as they need to stay at that size.
+
+    The final scale is not known yet, but the search starts from rows of shells and only grows, so a shell
+    that has its size at their scale keeps it. A shell resized after Fix is packed like all others."""
+    from functools import cache
+    from uv_straight_checks import shell_size
+    from uv_straight_pack_search import SearchMonitor
+    boxes,margin,rotate,target_size=list(data['boxes']),data['margin'],data['rotate'],data['target_size']
+    needs={}  # The layout scale at which a group has the size it needs.
+    present=1. if data['preserve_scale'] else math.inf
+    for group,indices in enumerate(members):
+        found=[]
+        for i in indices:
+            mesh,ids,_,normalize,_=records[i];mark=assignments[id(mesh)]['small'].get(mesh.shell_ids[ids[0]])
+            size=min(shell_size(mesh,set(ids))) if mark else 0.
+            if mark and size>.9*mark['minimum']:
+                found.append(1.001*mark['minimum']/(size*normalize));present=min(present,1./normalize)
+        if not found or len(found)<len(indices) and rigid.intersection(indices):continue
+        # Longer than the tile at that size: cannot be kept. Close to it: do not hold the scale of the whole layout.
+        longest=scale_limit([boxes[group]],target_size,margin,rotate)
+        if max(found)<=longest:needs[group]=min(max(found),.8*longest)
+    if not needs:return
+    @cache
+    def trial():
+        """Around other shells there are no such rows: what one second of the real search reaches, with a reserve."""
+        try:scale=plan(dict(data,seconds=1.,spread_small=False,reuse_cache=False))['scale']
+        except ValueError:scale=present  # shortcut: no layout within that second, so assume the present scale; give it more time if shells are found again.
+        return .75*scale
+    def start():
+        if data['obstacles']:return trial()
+        monitor=SearchMonitor(data['areas'],seconds=0,target_size=target_size)
+        if data['preserve_scale']:monitor.max_scale=1.
+        try:return layout_boxes([(h,w) if rotate and h>w else (w,h) for w,h in boxes],data['gap'],margin,monitor,target_size)[0]
+        except ValueError:return trial()
+    growth={}
+    for _ in range(12):
+        scale=start()
+        short={group:need/(.98*scale) for group,need in needs.items() if need>scale*growth.get(group,1.)}
+        if not short:break
+        growth.update(short)
+        for group,factor in short.items():boxes[group]=tuple(v*factor for v in data['boxes'][group])
+    else:return  # The tile has no room for all of them at that size: the usual layout.
+    data['boxes']=boxes
+    for group,factor in growth.items():
+        data['areas'][group]*=factor**2
+        data['triangles'][group]=[tuple((x*factor,y*factor) for x,y in tri) for tri in data['triangles'][group]]
+        for i in members[group]:
+            mesh,ids,minimum,normalize,_=records[i];records[i]=(mesh,ids,minimum,normalize*factor,boxes[group])
 
 
 def prepare(meshes, resolution, spacing_px, margin_px=20, normalize_density=True,
@@ -528,7 +579,7 @@ def prepare(meshes, resolution, spacing_px, margin_px=20, normalize_density=True
                      for i in indices]
             group_inputs.append((sources,[records[i][3] for i in indices],
                                  [texel_assignments[i]['id'] if texel_assignments[i] is not None else None for i in indices],
-                                 True, lock_density))  # Texel targets are active in both Density modes.
+                                 True))  # Texel targets are active in both Density modes.
         geometry=numerical.groups(group_inputs)
         for group_index,(indices,values) in enumerate(zip(members,geometry)):
             minimum,normalize,bounds,local,area=values
@@ -612,6 +663,8 @@ def prepare(meshes, resolution, spacing_px, margin_px=20, normalize_density=True
                 preserve_scale=lock_density, quick_insert=bool(selected_only and to_other),
                 normalize_density=bool(normalize_density))
     data['pack_groups']=[g for g in pack_memberships.values() if len(g['indices'])>1]
+    if any(found['small'] for found in assignments.values()):
+        _keep_small(data,members,adjusted,assignments,{i for indices in rigid.values() for i in indices})
     density_meshes = {id(mesh) for (mesh, *_), group in zip(records, texel_assignments)
                       if normalize_density or group is not None}
     snapshots=[]
@@ -622,7 +675,13 @@ def prepare(meshes, resolution, spacing_px, margin_px=20, normalize_density=True
                           tuple(tuple(values) for values in mesh.fn.getVertices()),
                           tuple((p.x,p.y,p.z) for p in mesh.fn.getPoints(om.MSpace.kWorld))
                           if id(mesh) in density_meshes else None))
-    return dict(obstacle_visibility={mesh.name: obstacle_masks[id(mesh)][0] for mesh in obstacle_meshes}
+    texel_groups={group['id']:(group['name'],group['density']) for group in texel_assignments if group is not None}
+    return dict(texel_groups=sorted(texel_groups.values(),key=lambda group:group[::-1]),
+                lost_groups=[(mesh.name.split('|')[-2],assignments[id(mesh)]['lost']) for mesh in meshes
+                             if assignments.get(id(mesh),{}).get('lost')],
+                # Density of a group in px/unit at this resolution, for a layout scale of one.
+                texel_factor=1. if lock_density else resolution/density_reference,
+                obstacle_visibility={mesh.name: obstacle_masks[id(mesh)][0] for mesh in obstacle_meshes}
                 if selected_only and to_other else {}, records=adjusted, data=data, record_groups=record_groups,preserve_source=bool(preserve_source),target_origin=target_origin,
                 reuse_key=reuse_key,preparation_cache_hit=False,
                 preparation_workers=numerical.used_workers,preparation_cpu_error=numerical.error,
@@ -646,6 +705,9 @@ def plan(data, callback=None, cancel=None, finish_cancel=None):
     monitor.tabi_seed=bool(data.get('tabi_seed',True))
     monitor.pack_groups=data.get('pack_groups',[])
     monitor.pack_boxes=data['boxes']
+    if data.get('preserve_scale'):
+        monitor.max_scale=1.
+        if not data.get('quick_insert'):monitor.compact=(data['margin'],data['precision'])
     monitor.resumed=session.best is not None
     monitor.resume_rounds=session.rounds
     if monitor.resumed:
@@ -679,7 +741,7 @@ def plan(data, callback=None, cancel=None, finish_cancel=None):
         if data.get('shape_proxies'):
             from uv_straight_pack_shapes import classify
             monitor.shape_profiles=classify(data['boxes'],data['triangles'],monitor)
-        if data.get('gpu') and data['method'] == 'contours' and not (data.get('quick_insert') and data.get('preserve_scale') and monitor.best is not None):
+        if data.get('gpu') and data['method'] == 'contours' and not (data.get('quick_insert') and data.get('preserve_scale') and monitor.best is not None and monitor.best['scale']>=1.):
             monitor.update('Connecting to GPU…',force=True)
             from uv_straight_pack_gpu import OpenCLPlacement
             steps=int(data.get('sequence_steps',1))
@@ -720,16 +782,18 @@ def plan(data, callback=None, cancel=None, finish_cancel=None):
         search_seconds=time.monotonic()-search_started
         saved_best=deepcopy(monitor.best)
         saved_pool=deepcopy(monitor.pool);saved_failures=deepcopy(monitor.failed_orders)
+        # Later moves stay inside the compact layout.
+        area=dict(data,target_size=result['bounds'][::-1]) if 'bounds' in result else data
         if data.get('spread_small') and not result.get('cancelled'):
             from uv_straight_pack_spread import redistribute
             def spread_progress(state):
                 if callback:callback(dict(iteration=monitor.iteration,free_percent=result['free_percent'],
                                           engine=monitor.engine,**state))
-            redistribute(data,result,finish_cancel if finish_cancel is not None else cancel,spread_progress)
+            redistribute(area,result,finish_cancel if finish_cancel is not None else cancel,spread_progress)
             result['elapsed']=time.monotonic()-monitor.started
         if data.get('pack_groups') and not result.get('cancelled'):
             from uv_straight_pack_groups import cluster
-            cluster(data,result,finish_cancel if finish_cancel is not None else cancel,callback)
+            cluster(area,result,finish_cancel if finish_cancel is not None else cancel,callback)
             result['elapsed']=time.monotonic()-monitor.started
         _orient_square_layout(data,result)
         from uv_straight_pack_metrics import finish_area
@@ -786,6 +850,7 @@ def _orient_square_layout(data,result):
         else:vertical+=1
     if vertical<=horizontal:return
     scale=result['scale']
+    if 'bounds' in result:width=result['bounds'][0]  # Free space above the shells moves to their right.
     result['positions']={
         i:(width-y-data['boxes'][i][0 if turns[i]%2 else 1]*scale,x)
         for i,(x,y) in result['positions'].items()
@@ -853,12 +918,9 @@ def _contact_box_seed(data,monitor):
 
 
 def _fixed_layout(data,monitor,backend):
-    """Search translations/quarter turns at exactly the source UV scale."""
+    """Short search at exactly the source UV scale. Without a fit the caller reduces all shells evenly."""
     boxes=data['boxes'];gap=data['gap'];margin=data['margin'];rotate=data['rotate']
-    width,height=(v-2*margin for v in monitor.target_size)
-    if any(not ((w<=width+1e-12 and h<=height+1e-12) or
-                (rotate and h<=width+1e-12 and w<=height+1e-12)) for w,h in boxes):
-        raise ValueError('Keep Texel Groups: a shell does not fit in the selected UV area at the requested density.')
+    if scale_limit(boxes,monitor.target_size,margin,rotate,data['areas'])<1.-1e-9:return
     from uv_straight_contour_pack import _order,trial,trial_many
     method=data['method'];obstacles=data['obstacles'];grid=data['precision']
     extent=tuple(v-2*margin+gap for v in monitor.target_size)
@@ -872,10 +934,8 @@ def _fixed_layout(data,monitor,backend):
     ordering=0;exact_attempted=False
     seen_orders = set()
     quick = data.get('quick_insert')
-    if quick and not monitor.seconds and not monitor.iteration_limit:
-        monitor.deadline = min(monitor.deadline, time.monotonic() + 5.)
-    # Bound the number of candidates when both search limits are unlimited.
-    while monitor.seconds or monitor.iteration_limit or ordering < 128:
+    # A few candidates are enough: the search below this scale returns to it when it gets close.
+    while ordering < (128 if quick else 16) and not (monitor.iteration_limit and monitor.iteration*2>=monitor.iteration_limit):
         monitor.check()
         if quick:
             order = tuple(_order(boxes,ordering))
@@ -919,22 +979,63 @@ def _fixed_layout(data,monitor,backend):
             result=_shelves(sizes,_order(sizes,ordering),1.,extent,gap,monitor)
             ordering+=1
             if result is not None:monitor.consider(1.,{i:(x+margin,y+margin) for i,(x,y) in result.items()},turns)
-        # Occupied area cannot increase at a locked scale. A complete plan
-        # meets the objective; do not spend the remaining time growing it.
         if monitor.best is not None:return
+
+
+def _compact_layout(data,monitor,backend):
+    """All groups already have their densities: use the rest of the search to make the layout lower, then narrower.
+
+    The contour search runs at the same scale in an area smaller than the best layout, until a limit or Stop."""
+    from uv_straight_contour_pack import _evolved_orders,_promote_failed,trial,trial_many
+    boxes=data['boxes'];gap=data['gap'];margin=data['margin'];rotate=data['rotate'];grid=data['precision']
+    full=monitor.target_size;variation=18+monitor.resume_rounds*4
+    parallel=backend is not None and hasattr(backend,'place_many') and len(boxes)>=12
+    cells=[tuple(math.ceil(v*grid)/grid for v in box) for box in boxes];border=math.ceil(margin*grid)/grid
+    def possible(size):
+        return min(size)>2*border and scale_limit(cells,size,border,rotate,data['areas'])>=1.-1e-9
+    def lower(step):return full[0],height-step/grid
+    def narrower(step):return width-step/grid,height
+    monitor.precision=grid
+    try:
+        while True:
+            height,width=monitor.best['bounds']
+            smaller=lower if possible(lower(1)) else narrower
+            if not possible(smaller(1)):return
+            size=smaller(max(1,round((height if smaller is lower else width)*grid*(.001,.0025,.005,.01,.02)[variation%5])))
+            monitor.target_size=size if possible(size) else smaller(1)
+            orders=_evolved_orders(boxes,monitor.best,variation)
+            promoted=_promote_failed(monitor,variation)
+            if promoted:orders[1]=promoted[0]
+            if parallel:
+                backend.placement_modes=[1,1,0,1]
+                results=trial_many(boxes,data['triangles'],1.,grid,gap,margin,rotate,
+                                   data['static_triangles'],monitor,range(4),backend,orders)
+            else:
+                results=[trial(boxes,data['triangles'],1.,grid,gap,margin,rotate,
+                               data['static_triangles'],monitor,variation,backend,order=orders[variation%4])]
+            for result in results:
+                if result is not None:monitor.consider(1.,*result)
+            variation+=1
+    finally:monitor.target_size=full
 
 
 def _plan(data, monitor, cancel, backend):
     import time
     from uv_straight_pack_search import SearchStopped,StageExpired
+    locked = data.get('preserve_scale')
     boxes,gap,margin = data['boxes'],data['gap'],data['margin']
     rotate,method,obstacles = data['rotate'],data['method'],data['obstacles']
     target_size=monitor.target_size
     try:
+        if locked and monitor.best is None:
+            # Leave most of a finite time to the reduced search.
+            monitor.stage_deadline=time.monotonic()+min(5. if data.get('quick_insert') else math.inf,
+                                                        monitor.seconds*.25 or math.inf)
+            try:_fixed_layout(data,monitor,backend)
+            except StageExpired:pass
+            finally:monitor.stage_deadline=None
         if monitor.best is not None:
             pass  # Resume a complete validated seed instead of rebuilding a floor.
-        elif data.get('preserve_scale'):
-            _fixed_layout(data,monitor,backend)
         elif method=='contours' and obstacles:
             # Bounding boxes can overfill a tile where the true contours fit.
             # Keep this optional seed short, including obstacle subtraction.
@@ -954,13 +1055,13 @@ def _plan(data, monitor, cancel, backend):
             monitor.default_turns = turns
             sizes = [(h,w) if turns[i] else (w,h) for i,(w,h) in enumerate(boxes)]
             layout_boxes(sizes,gap,margin,monitor,target_size)
-        if method == 'contours' and not data.get('preserve_scale'):
+        if method == 'contours' and (monitor.best is None or monitor.best['scale']<monitor.max_scale):
             if monitor.iteration_limit and monitor.iteration>=monitor.iteration_limit:
                 monitor.iteration_limit_reached=True;raise SearchStopped()
             # A raster cell can close an otherwise usable pocket at the source
             # scale. Keep the certified continuous fit as a floor and still
             # let the normal search grow all shells together.
-            if (not data.get('normalize_density') and 2<=len(boxes)<=24 and
+            if (not locked and not data.get('normalize_density') and 2<=len(boxes)<=24 and
                     (monitor.best is None or monitor.best['scale']<1.)):
                 from uv_straight_pack_area import scale_limit
                 from uv_straight_pack_refine import fixed_contour_seed
@@ -976,8 +1077,11 @@ def _plan(data, monitor, cancel, backend):
             from uv_straight_contour_pack import search
             search(boxes,data['triangles'],data['areas'],gap,margin,rotate,
                    data['static_triangles'],monitor,data['precision'],backend)
+        if (locked and method == 'contours' and not data.get('quick_insert') and
+                monitor.best is not None and monitor.best['scale']>=1.):
+            _compact_layout(data,monitor,backend)
     except ValueError:
-        if method != 'contours' or data.get('preserve_scale'): raise
+        if method != 'contours': raise
         # Rectangles may not fit while the actual contours do.
         try:
             from uv_straight_contour_pack import search
@@ -992,8 +1096,6 @@ def _plan(data, monitor, cancel, backend):
     if monitor.best is None:
         if cancel is not None and cancel.is_set():
             return dict(cancelled=True,shells=0,elapsed=time.monotonic()-monitor.started,**monitor.statistics())
-        if data.get('preserve_scale'):
-            raise ValueError('Keep Texel Groups: no complete layout found at the requested densities. UVs were not changed.')
         raise ValueError('No complete layout found. Increase search time or iteration limit, or reduce spacing.')
     result = dict(monitor.best)
     result.pop('order',None)
@@ -1138,6 +1240,9 @@ def apply(prepared, result, callback=None, _refine=True, source_callback=None):
         from uv_straight_pack_cache import remember_committed
         remember_committed(prepared['data'],result)
     result['preparation_cache_hit']=prepared.get('preparation_cache_hit',False)
+    result['texel_groups']=[(name,density,density*prepared['texel_factor']*result['scale'])
+                            for name,density in prepared['texel_groups']]
+    result['lost_groups']=prepared['lost_groups']
     if prepared.get('reuse_key') is not None:
         replay=dict(prepared)
         after={entry['name']:dict(enumerate(zip(*om.MFnMesh(entry['handle'].object()).getUVs(entry['uv_set'])))) for entry in entries}

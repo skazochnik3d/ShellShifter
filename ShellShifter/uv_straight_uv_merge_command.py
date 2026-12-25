@@ -159,6 +159,9 @@ class MergeOperation:
                 mod.connect(target, linked)
         for attr, value in result.metadata.items():
             mod.newPlugValueString(dep.findPlug(attr, False), json.dumps(value))
+        from uv_straight_groups import follow_cleanup
+        for plug, value in follow_cleanup(mesh_fn(shape), destination, protected):
+            mod.newPlugValueString(plug, value)
         self.execute(mod)
         # Validate complete merged arrays before deleting any extra set.
         self.stage = 'verifying merged UVs before deletion'

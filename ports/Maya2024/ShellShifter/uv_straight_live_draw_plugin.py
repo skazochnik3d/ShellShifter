@@ -30,6 +30,7 @@ class ViewportData(om.MUserData):
         super().__init__(False)
         self.source = None
         self.meshes = []
+        self.wire = False
 
 
 class ViewportDrawOverride(omr.MPxDrawOverride):
@@ -52,6 +53,7 @@ class ViewportDrawOverride(omr.MPxDrawOverride):
     def prepareForDraw(self, obj_path, camera_path, frame_context, old_data):
         state.VIEWPORT_PREPARE_COUNT += 1
         data = old_data if isinstance(old_data, ViewportData) else ViewportData()
+        data.wire = bool(frame_context.getDisplayStyle() & omr.MFrameContext.kWireFrame)
         source = state.VIEWPORT_PAYLOAD
         if source is not None:
             kind, panel = frame_context.renderingDestination()
@@ -84,15 +86,23 @@ class ViewportDrawOverride(omr.MPxDrawOverride):
                         else:
                             draw_manager.mesh(omr.MUIDrawManager.kTriangles, part.points, normal=part.normals,
                                               color=part.colors, index=part.index)
-                if getattr(state, 'VIEWPORT_WIREFRAME', False):
-                    # Maya's wireframe lies under this layer: draw the colored faces' edges on top.
-                    draw_manager.setDepthPriority(85)
-                    draw_manager.setPaintStyle(omr.MUIDrawManager.kFlat)
-                    draw_manager.setColor(om.MColor((0., 0., 0., .45)))
-                    draw_manager.setLineWidth(1.)
-                    for mesh in data.meshes:
-                        if getattr(mesh, 'edges', None) is not None:
-                            draw_manager.mesh(omr.MUIDrawManager.kLines, mesh.edges)
+                # Maya's wireframe and selection highlight lie under this layer: repeat them on top.
+                # Like Maya's: wires on selected objects, or on all of them with the panel's Wireframe on Shaded.
+                draw_manager.setDepthPriority(85)
+                draw_manager.setPaintStyle(omr.MUIDrawManager.kFlat)
+                draw_manager.setLineWidth(1.)
+                for mesh in data.meshes:
+                    if mesh.edges is not None and (data.wire or state.VIEWPORT_WIREFRAME and mesh.active):
+                        draw_manager.setColor(mesh.wire_color)
+                        draw_manager.mesh(omr.MUIDrawManager.kLines, mesh.edges)
+                draw_manager.setDepthPriority(90)
+                for mesh in data.meshes:
+                    for item in getattr(mesh, 'highlights', ()):
+                        draw_manager.setPaintStyle(omr.MUIDrawManager.kStippled if item.mode == omr.MUIDrawManager.kTriangles
+                                                   else omr.MUIDrawManager.kFlat)
+                        draw_manager.setColor(item.color)
+                        draw_manager.setPointSize(item.size)
+                        draw_manager.mesh(item.mode, item.points, index=item.index)
                 state.VIEWPORT_DRAW_COUNT += 1
                 state.VIEWPORT_DRAW_ERROR = ''
             finally:
@@ -102,7 +112,7 @@ class ViewportDrawOverride(omr.MPxDrawOverride):
 
 
 def initializePlugin(obj):
-    plugin = om.MFnPlugin(obj, 'ShellShifter', '1.4.265.2', 'Any')
+    plugin = om.MFnPlugin(obj, 'ShellShifter', '1.4.265.4', 'Any')
     plugin.registerNode(TYPE_NAME, TYPE_ID, LivePreviewShape, lambda: None,
                         om.MPxNode.kLocatorNode, DRAW_CLASSIFICATION)
     omr.MDrawRegistry.registerDrawOverrideCreator(DRAW_CLASSIFICATION, DRAW_REGISTRANT,

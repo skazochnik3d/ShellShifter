@@ -98,7 +98,13 @@ BUTTON_IDS.update({'÷2': 'tiles_down', '×2': 'tiles_up', 'Get': 'density_get',
                    'Set': 'density_set', 'Analyse && Show': 'density_analyse',
                    'Show Color':'density_analyse','Clear Color':'density_clear',
                    'Clear': 'density_clear', 'U': 'flip_u', 'V': 'flip_v',
-                   'Analyse': 'overlap_analyse','Analyse Select':'overlap_analyse'})
+                   'Analyse': 'overlap_analyse','Analyse Select':'overlap_analyse',
+                   'H pin': 'mark_h', 'V pin': 'mark_v', 'Mark Done UVs': 'done',
+                   'Pick in UV Editor': 'select_in_tile'})
+# These only open palettes, panels or dialogs, so G keeps the previous function.
+_NOT_REPEATED = frozenset((
+    'window', 'popup', 'check_updates', 'rotate_angle', 'texel_groups', 'shell_groups',
+    'texture_transfer', 'display_texel', 'display_checker', 'material_convert'))
 
 # The palette uses short captions where the surrounding section supplies context.
 # Keep pie entries and its function picker consistent with those visible controls;
@@ -245,9 +251,24 @@ def tooltip_label(title):
 
 
 def register_button(window, title, callback):
-    action = BUTTON_IDS.get(title)
-    if action:
-        window.shortcut_actions[action] = callback
+    action = BUTTON_IDS.get(title, title)
+    window.shortcut_actions[action] = callback
+    return action
+
+
+def remember(action):
+    """Add the function to Maya's own Repeat Last history, shared with native commands."""
+    if action in _NOT_REPEATED:
+        return
+    from maya import cmds
+    cmds.repeatLast(
+        addCommand='python("import uv_straight_actions; uv_straight_actions.repeat(\'{}\')")'.format(action),
+        addCommandLabel='ShellShifter: ' + (BY_ID[action][1] if action in BY_ID else action))
+
+
+def repeat(action):
+    from uv_straight_menu import after_menu_interaction
+    after_menu_interaction(lambda: _perform(action))
 
 
 def tool_window():
@@ -262,6 +283,16 @@ def tool_window():
     return next((window for window in valid if window.isVisible()), valid[0] if valid else None)
 
 
+def _perform(action):
+    import uv_straight as uv
+    window = tool_window()
+    if window is None:
+        uv.show()
+        window = tool_window()
+    uv._run(window.shortcut_actions[action])
+    remember(action)
+
+
 def execute(action):
     if action not in BY_ID:
         raise ValueError('This ShellShifter function is no longer available.')
@@ -274,8 +305,4 @@ def execute(action):
         import uv_straight_preview as preview
         menu.after_menu_interaction(lambda: uv._run(preview.toggle_popup))
         return
-    window = tool_window()
-    if window is None:
-        uv.show()
-        window = tool_window()
-    uv._run(window.shortcut_actions[action])
+    _perform(action)

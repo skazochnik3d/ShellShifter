@@ -3,6 +3,7 @@
 The caller must supply verified UV bounds for the exact parent viewport.
 The native manager supplies bounds from a registered Maya UV context.
 """
+import ctypes
 import math
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -18,7 +19,83 @@ def project_uv(point, bounds, width, height):
                          (top - point[1]) * height / (top - bottom))
 
 
-class ColorOverlay(QtWidgets.QWidget):
+def host_windows(viewport):
+    """The viewport's window and its owners. Minimizing an owner hides them all, yet Qt still calls them visible."""
+    result = []
+    while viewport is not None:
+        result.append(viewport.window())
+        viewport = result[-1].parentWidget()
+    return result
+
+
+class HostedOverlay(QtWidgets.QWidget):
+    """Follows the state of every owner window; shown over a hidden one it would stay on the bare desktop."""
+    hosts = ()
+
+    def _watch_hosts(self, hosts):
+        if list(hosts) != list(self.hosts):  # Docking moves the viewport to another window.
+            for window in self.hosts:
+                try:
+                    window.removeEventFilter(self)
+                except RuntimeError:
+                    pass  # The old floating window is already gone.
+            for window in hosts:
+                window.installEventFilter(self)
+            self.hosts = hosts
+
+    def _host_shown(self):
+        self._watch_hosts(host_windows(self.viewport))
+        return self.viewport.isVisible() and not any(window.isMinimized() for window in self.hosts)
+
+    def _owner_event(self, watched, event):
+        """True for events of windows above the viewport's own one: only their state matters."""
+        if watched not in self.hosts[1:]:
+            return False
+        if event.type() == QtCore.QEvent.WindowStateChange:
+            self.sync_geometry()
+        return True
+
+
+class ViewportFrame:
+    # Copies the picture Maya has drawn in its viewport window; QScreen.grabWindow takes twice as long.
+    def __init__(self):
+        self.user, self.gdi = ctypes.WinDLL('user32'), ctypes.WinDLL('gdi32')
+        for function in (self.user.GetDC, self.gdi.CreateCompatibleDC, self.gdi.CreateDIBSection, self.gdi.SelectObject):
+            function.restype = ctypes.c_void_p
+        self.context = self.bitmap = self.image = None
+
+    def read(self, window, width, height):
+        handle = ctypes.c_void_p
+        if self.image is None or (self.image.width(), self.image.height()) != (width, height):
+            self.release()
+            header = (ctypes.c_uint32*10)(40, width, -height & 0xffffffff, 1 | 32 << 16)  # 32-bit, top row first.
+            bits = handle()
+            self.context = self.gdi.CreateCompatibleDC(None)
+            self.bitmap = self.gdi.CreateDIBSection(None, header, 0, ctypes.byref(bits), None, 0)
+            if not self.context or not self.bitmap:
+                self.release()
+                raise OSError('No memory for the UV viewport picture')
+            self.gdi.SelectObject(handle(self.context), handle(self.bitmap))
+            self.pixels = (ctypes.c_ubyte*(width*height*4)).from_address(bits.value)
+            self.image = QtGui.QImage(self.pixels, width, height, QtGui.QImage.Format_RGB32)
+        source = self.user.GetDC(handle(window))
+        self.gdi.BitBlt(handle(self.context), 0, 0, width, height, handle(source), 0, 0, 0x00CC0020)  # SRCCOPY
+        self.user.ReleaseDC(handle(window), handle(source))
+        self.gdi.GdiFlush()
+        return self.image
+
+    def release(self):
+        self.image = self.pixels = None
+        if self.context:
+            self.gdi.DeleteDC(ctypes.c_void_p(self.context))
+        if self.bitmap:
+            self.gdi.DeleteObject(ctypes.c_void_p(self.bitmap))
+        self.context = self.bitmap = None
+
+    __del__ = release
+
+
+class ColorOverlay(HostedOverlay):
     def __init__(self, viewport, bounds_provider):
         # A child QWidget clears QmayaGLWidget's framebuffer to black. An
         # owned translucent tool window is composited by Windows instead.
@@ -35,6 +112,10 @@ class ColorOverlay(QtWidgets.QWidget):
         self.bounds_provider = bounds_provider
         self.payload = []
         self.selected_points = []
+        self.pins = None
+        self.pin_count = 0
+        self.pin_raster = None
+        self.pin_exact = False
         self.tiles = []
         self.hot_tiles = frozenset()
         self.hover_tile = None
@@ -56,10 +137,14 @@ class ColorOverlay(QtWidgets.QWidget):
         self.raster_timer = QtCore.QTimer(self)
         self.raster_timer.setSingleShot(True)
         self.raster_timer.timeout.connect(self._settle_raster)
-        self.projection_timer = QtCore.QTimer(self)
-        self.projection_timer.setSingleShot(True)
-        self.projection_timer.timeout.connect(self._sync_projection_after_event)
+        self.projection_posted = False
         self.projection_changed = None
+        self.moving = self.navigating = False
+        self.frame = ViewportFrame()
+        self.moving_timer = QtCore.QTimer(self)
+        self.moving_timer.setSingleShot(True)
+        self.moving_timer.setInterval(150)
+        self.moving_timer.timeout.connect(self._camera_stopped)
         self.async_polygon_limit = 8000
         self.raster_signals = RasterSignals(self)
         self.raster_signals.finished.connect(self._raster_finished, QtCore.Qt.QueuedConnection)
@@ -72,7 +157,6 @@ class ColorOverlay(QtWidgets.QWidget):
         self.error = ''
         self.closing = False
         viewport.installEventFilter(self)
-        viewport.window().installEventFilter(self)
         self.sync_geometry()
 
     def sync_geometry(self):
@@ -82,17 +166,16 @@ class ColorOverlay(QtWidgets.QWidget):
         geometry = QtCore.QRect(viewport.mapToGlobal(QtCore.QPoint(0, 0)), viewport.size())
         if self.geometry() != geometry:
             self.setGeometry(geometry)
-        visible = bool(self.payload or self.distortion or self.selected_points or self.tiles) and viewport.isVisible() and not viewport.window().isMinimized()
+        visible = bool(self.payload or self.distortion or self.selected_points or self.tiles) and self._host_shown()
         if self.isVisible() != visible:
             self.setVisible(visible)
 
     def eventFilter(self, watched, event):
-        if self.closing:
+        if self.closing or self._owner_event(watched, event):
             return False
         if event.type() in (QtCore.QEvent.Close, QtCore.QEvent.Destroy):
             self.closing = True
             self.raster_timer.stop()
-            self.projection_timer.stop()
             self.projection_changed = None
             self._cancel_async_raster()
             self.setUpdatesEnabled(False)
@@ -107,6 +190,7 @@ class ColorOverlay(QtWidgets.QWidget):
             self.group_polygons.clear()
             self.group_rectangles.clear()
             self.distortion_raster = None
+            self.hide()  # The window may survive this Close; its last frame must not stay on screen.
             return False
         if event.type() in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
                             QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.Wheel,
@@ -116,15 +200,19 @@ class ColorOverlay(QtWidgets.QWidget):
             input_callback = getattr(self, 'interaction_changed', None)
             if input_callback is not None and watched is self.viewport and input_callback(self, event):
                 return True  # A group square is being dragged: the Maya tool must not see this event.
+            if event.type() == QtCore.QEvent.MouseButtonPress:  # Maya goes on moving the camera when Alt is released first.
+                self.navigating = bool(event.modifiers() & QtCore.Qt.AltModifier)
+            if watched is self.viewport and self.isVisible() and (
+                    event.type() == QtCore.QEvent.Wheel or
+                    event.type() == QtCore.QEvent.MouseMove and event.buttons() != QtCore.Qt.NoButton and
+                    self.navigating):
+                if not self.moving:
+                    self.moving = True
+                    self.repaint()  # Covers Maya's viewport before its first moved frame appears.
+                self.moving_timer.start()
             callback = getattr(self, 'view_changed', None)
             if callback is not None:
                 callback()
-            self.schedule_projection_sync()
-        if event.type() in (
-                QtCore.QEvent.Paint, QtCore.QEvent.UpdateRequest):
-            # The filter runs BEFORE Maya updates its view. Read the native
-            # bounds on the next event-loop turn, after the host paint/input.
-            # The overlay's own paint never schedules this timer.
             self.schedule_projection_sync()
         if event.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Move,
                             QtCore.QEvent.Show, QtCore.QEvent.Hide,
@@ -132,9 +220,23 @@ class ColorOverlay(QtWidgets.QWidget):
             self.sync_geometry()
         return False
 
+    def _camera_stopped(self):
+        self.moving = False
+        self.update()
+
     def schedule_projection_sync(self):
-        if not self.closing and not self.projection_timer.isActive():
-            self.projection_timer.start(0)
+        # Maya draws its frame inside the input handler and sends no Paint event. A timer would
+        # starve while the mouse moves; a posted event runs as soon as that handler returns.
+        if not self.closing and not self.projection_posted:
+            self.projection_posted = True
+            QtCore.QCoreApplication.postEvent(self, QtCore.QEvent(QtCore.QEvent.User), 1)
+
+    def event(self, event):
+        if event.type() == QtCore.QEvent.User:
+            self.projection_posted = False
+            self._sync_projection_after_event()
+            return True
+        return super().event(event)
 
     def _sync_projection_after_event(self):
         if not self.closing and self.projection_changed is not None:
@@ -145,6 +247,7 @@ class ColorOverlay(QtWidgets.QWidget):
         self.payload = payload
         self.sync_geometry()
         if changed:
+            self.pins = None
             self.update()
 
     def set_tiles(self, tiles):
@@ -210,6 +313,7 @@ class ColorOverlay(QtWidgets.QWidget):
         """Labels keep 12 px at every zoom."""
         font = QtGui.QFont('Segoe UI')
         font.setPixelSize(12)
+        font.setStyleStrategy(QtGui.QFont.NoSubpixelAntialias)  # The same text over a clear and an opaque background.
         bold = QtGui.QFont(font)
         bold.setWeight(QtGui.QFont.DemiBold)
         for group_id, cell, rgb, name, density, count in tiles:
@@ -231,8 +335,10 @@ class ColorOverlay(QtWidgets.QWidget):
             text = rect.adjusted(7, 0, -7, -5)
             title = strip.adjusted(7, 0, -7, 0)
             wide = rect.width() > 95
-            detail = density if wide else str(count)
+            detail = density
             space = text.width()-QtGui.QFontMetricsF(font).horizontalAdvance(detail)-6
+            if space < 24:  # No room for both: the name stays.
+                detail, space = '', text.width()
             painter.setFont(bold)
             painter.setPen(QtGui.QColor('#f2f2f2'))
             painter.drawText(title, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
@@ -246,11 +352,104 @@ class ColorOverlay(QtWidgets.QWidget):
                 if not count:
                     painter.drawText(text, QtCore.Qt.AlignCenter, 'Drop shells here')
 
+    def _build_pins(self):
+        """One (color, line width, dot size, segments, points) batch per color."""
+        batches = {}
+        for color, segments, points in self.payload:
+            batch = batches.setdefault(tuple(color), ([], []))
+            batch[0].extend(segments)
+            batch[1].extend(points)
+        styles = [(QtGui.QColor.fromRgbF(*color), 3., 7., *batch) for color, batch in batches.items()]
+        if self.selected_points:
+            styles += [(QtGui.QColor(20, 28, 20, 220), 0., 12., [], self.selected_points),
+                       (QtGui.QColor(92, 255, 72), 0., 8.8, [], self.selected_points)]
+        self.pins = [(color, width, dot, np.array(segments, dtype=float).reshape(-1, 4),
+                      np.array(points, dtype=float).reshape(-1, 2))
+                     for color, width, dot, segments, points in styles]
+        self.pin_count = sum(len(batch[3])+len(batch[4]) for batch in self.pins)
+        self.pin_raster = None
+
+    def _paint_pins(self, painter, bounds, width, height, fast=False):
+        left, right, bottom, top = bounds
+        scale = np.array((width/(right-left), -height/(top-bottom)))
+        size = np.array((width, height))
+
+        def distinct(rows):
+            # Zoomed out, most pins fall on the same quarter pixel.
+            return rows[np.sort(np.unique(np.round(rows*4), axis=0, return_index=True)[1])]
+
+        painter.setBrush(QtCore.Qt.NoBrush)
+        for color, line, dot, segments, points in self.pins:
+            ends = (segments.reshape(-1, 2, 2)-(left, top))*scale
+            seen = ((ends.max(axis=1) >= -line) & (ends.min(axis=1) <= size+line)).all(axis=1)
+            if seen.any():
+                # Flat ends draw five times faster; the dots cover them.
+                painter.setPen(QtGui.QPen(color, line, QtCore.Qt.SolidLine,
+                                          QtCore.Qt.FlatCap if fast and len(points) else QtCore.Qt.RoundCap))
+                painter.drawLines([QtCore.QLineF(*row) for row in distinct(ends[seen].reshape(-1, 4)).tolist()])
+            spots = (points-(left, top))*scale
+            seen = ((spots >= -dot) & (spots <= size+dot)).all(axis=1)
+            if fast and seen.any():
+                ratio, side = painter.device().devicePixelRatioF(), math.ceil(dot)+2
+                stamp = QtGui.QPixmap(math.ceil(side*ratio), math.ceil(side*ratio))
+                stamp.setDevicePixelRatio(ratio)
+                stamp.fill(QtCore.Qt.transparent)
+                brush = QtGui.QPainter(stamp)
+                brush.setRenderHint(QtGui.QPainter.Antialiasing)
+                brush.setPen(QtGui.QPen(color, dot, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+                brush.drawPoint(QtCore.QPointF(side/2, side/2))
+                brush.end()
+                for x, y in np.unique(np.round(spots[seen]-side/2).astype(int), axis=0).tolist():
+                    painter.drawPixmap(x, y, stamp)
+            elif seen.any():
+                painter.setPen(QtGui.QPen(color, dot, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+                painter.drawPoints(QtGui.QPolygonF([QtCore.QPointF(*row) for row in distinct(spots[seen]).tolist()]))
+
+    def _draw_pins(self, painter, bounds):
+        if self.pins is None:
+            self._build_pins()
+        width, height = self.width(), self.height()
+        if self.pin_count <= 1000:
+            self._paint_pins(painter, bounds, width, height)
+            return
+        # Many pins take longer than a frame: move their picture with the camera, redraw it once settled.
+        left, right, bottom, top = bounds
+        exact, self.pin_exact = self.pin_exact, False
+        if self.pin_raster is not None:
+            _, view, (rl, rr, rb, rt), size = self.pin_raster
+            scale = (view[1]-view[0])/(right-left)
+            if (size != (width, height) or left < rl or right > rr or bottom < rb or top > rt or
+                    not .77 <= scale <= 1.3 or (exact and view != bounds)):
+                self.pin_raster = None
+        if self.pin_raster is None:
+            mx, my = round(width*.2), round(height*.2)
+            du, dv = mx*(right-left)/width, my*(top-bottom)/height
+            covered = left-du, right+du, bottom-dv, top+dv
+            ratio = self.devicePixelRatioF()
+            image = QtGui.QImage(math.ceil((width+2*mx)*ratio), math.ceil((height+2*my)*ratio),
+                                 QtGui.QImage.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(ratio)
+            image.fill(QtCore.Qt.transparent)
+            raster = QtGui.QPainter(image)
+            try:
+                raster.setRenderHint(QtGui.QPainter.Antialiasing)
+                self._paint_pins(raster, covered, width+2*mx, height+2*my, fast=True)
+            finally:
+                raster.end()
+            self.pin_raster = image, bounds, covered, (width, height)
+        elif self.pin_raster[1] != bounds:
+            self.raster_timer.start(100)
+        image, _, (rl, rr, rb, rt), _ = self.pin_raster
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        painter.drawImage(QtCore.QRectF((rl-left)*width/(right-left), (top-rt)*height/(top-bottom),
+                                        (rr-rl)*width/(right-left), (rt-rb)*height/(top-bottom)), image)
+
     def set_selected_points(self, points):
         changed = points != self.selected_points
         self.selected_points = list(points)
         self.sync_geometry()
         if changed:
+            self.pins = None
             self.update()
 
     def set_distortion(self, payload, groups=None):
@@ -314,6 +513,7 @@ class ColorOverlay(QtWidgets.QWidget):
 
     def _settle_raster(self):
         if not self.closing:
+            self.pin_exact = True
             if len(self.distortion_polygons) > self.async_polygon_limit:
                 self.async_exact = True
             else:
@@ -488,42 +688,17 @@ class ColorOverlay(QtWidgets.QWidget):
             project_uv((0., 0.), bounds, self.width(), self.height())
             painter.setRenderHint(QtGui.QPainter.Antialiasing)
             painter.setClipRect(self.rect())
+            if self.moving:
+                # Windows never shows two windows in step, so while the camera moves
+                # this one carries Maya's finished frame together with the pins.
+                ratio = self.devicePixelRatioF()
+                painter.drawImage(self.rect(), self.frame.read(
+                    int(self.viewport.winId()), round(self.width()*ratio), round(self.height()*ratio)))
             painter.setPen(QtCore.Qt.NoPen)
             self._draw_tiles(painter, bounds)
             painter.setPen(QtCore.Qt.NoPen)
             self._draw_distortion(painter, bounds)
-            left, right, bottom, top = bounds
-            sx = self.width() / (right - left)
-            sy = self.height() / (top - bottom)
-
-            def project(point):
-                return QtCore.QPointF((point[0] - left) * sx, (top - point[1]) * sy)
-
-            def visible_points(points, radius):
-                du, dv = radius / sx, radius / sy
-                return [project(point) for point in points
-                        if left-du <= point[0] <= right+du and bottom-dv <= point[1] <= top+dv]
-
-            for color, segments, points in self.payload:
-                qcolor = QtGui.QColor.fromRgbF(*color)
-                pen = QtGui.QPen(qcolor, 3.)
-                pen.setCapStyle(QtCore.Qt.RoundCap)
-                painter.setPen(pen)
-                for a, b in segments:
-                    painter.drawLine(project(a), project(b))
-                painter.setPen(QtCore.Qt.NoPen)
-                painter.setBrush(qcolor)
-                for point in visible_points(points, 3.5):
-                    painter.drawEllipse(point, 3.5, 3.5)
-            if self.selected_points:
-                points = visible_points(self.selected_points, 6.)
-                painter.setPen(QtCore.Qt.NoPen)
-                painter.setBrush(QtGui.QColor(20, 28, 20, 220))
-                for point in points:
-                    painter.drawEllipse(point, 6., 6.)
-                painter.setBrush(QtGui.QColor(92, 255, 72))
-                for point in points:
-                    painter.drawEllipse(point, 4.4, 4.4)
+            self._draw_pins(painter, bounds)
             self.draw_count += 1
             self.error = ''
         except Exception as error:
@@ -538,7 +713,6 @@ class ColorOverlay(QtWidgets.QWidget):
             return
         self.closing = True
         self.raster_timer.stop()
-        self.projection_timer.stop()
         self.projection_changed = None
         self._cancel_async_raster()
         self.setUpdatesEnabled(False)
@@ -558,16 +732,16 @@ class ColorOverlay(QtWidgets.QWidget):
         if viewport is not None:
             try:
                 viewport.removeEventFilter(self)
-                viewport.window().removeEventFilter(self)
             except RuntimeError:
                 pass
+        self._watch_hosts(())
         self.hide()
         self.close()
         self.viewport = None
         self.editor_root = None
 
 
-class ViewportEdgeOverlay(QtWidgets.QWidget):
+class ViewportEdgeOverlay(HostedOverlay):
     """Transparent model-viewport layer for non-selectable validation edges."""
     def __init__(self, viewport):
         super().__init__(viewport, QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint |
@@ -584,7 +758,6 @@ class ViewportEdgeOverlay(QtWidgets.QWidget):
         self.closing = False
         self.view_changed = None
         viewport.installEventFilter(self)
-        viewport.window().installEventFilter(self)
         self.sync_geometry()
 
     def sync_geometry(self):
@@ -594,16 +767,17 @@ class ViewportEdgeOverlay(QtWidgets.QWidget):
                                 self.viewport.size())
         if self.geometry() != geometry:
             self.setGeometry(geometry)
-        visible = bool(self.segments) and self.viewport.isVisible()
+        visible = bool(self.segments) and self._host_shown()
         if self.isVisible() != visible:
             self.setVisible(visible)
 
     def eventFilter(self, watched, event):
-        if self.closing:
+        if self.closing or self._owner_event(watched, event):
             return False
         if event.type() in (QtCore.QEvent.Close, QtCore.QEvent.Destroy):
             self.closing = True
             self.segments = []
+            self.hide()
             return False
         if event.type() in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
                             QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.Wheel,
@@ -657,9 +831,9 @@ class ViewportEdgeOverlay(QtWidgets.QWidget):
         if viewport is not None:
             try:
                 viewport.removeEventFilter(self)
-                viewport.window().removeEventFilter(self)
             except RuntimeError:
                 pass
+        self._watch_hosts(())
         self.hide()
         self.close()
         self.viewport = None

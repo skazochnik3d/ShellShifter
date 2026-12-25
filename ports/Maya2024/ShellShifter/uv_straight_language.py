@@ -19,9 +19,9 @@ TOOLTIPS = {
     'Pack selected shells around visible shells already in the target tile.': 'Пакует выбранные шеллы вокруг видимых шеллов в целевом тайле.',
     'Texel Groups': 'Группы текселя',
     'Group Tiles': 'Квадраты групп',
-    'Show a colored square for every Texel Group in the neighboring UV tiles, up to four per tile. Drop shells with the pointer over a square to add them to the group; the shells in the square are packed tightly and scaled together to fill it, UV Stacks kept as in Packing. Drag a square by its name to another tile; hold Shift to move all squares.': 'Показывает в соседних UV-тайлах цветной квадрат каждой тексель-группы, до четырёх в тайле. Отпусти шеллы, когда курсор над квадратом, чтобы добавить их в группу: шеллы в квадрате плотно упаковываются и вместе масштабируются под его размер, стеки UV сохраняются, как в Packing. Квадрат можно перенести в другой тайл за имя, с Shift переносятся все квадраты.',
+    'Show a colored square for every Texel Group in the neighboring UV tiles, up to four per tile. Drop shells with the pointer over a square to add them to the group; the shells in the square are packed tightly and scaled together to fill it, UV Stacks kept as in Packing. Drag a square by its name to another tile; hold Shift to move all squares. Double-click the name to select the group\'s shells.': 'Показывает в соседних UV-тайлах цветной квадрат каждой тексель-группы, до четырёх в тайле. Отпусти шеллы, когда курсор над квадратом, чтобы добавить их в группу: шеллы в квадрате плотно упаковываются и вместе масштабируются под его размер, стеки UV сохраняются, как в Packing. Квадрат можно перенести в другой тайл за имя, с Shift переносятся все квадраты. Двойной клик по имени выделяет шеллы группы.',
     'Keep Texel Groups': 'Сохранять тексель групп',
-    'Pack at the exact Texel Group densities. If the shells do not fit, UVs stay unchanged.': 'Пакует с заданным текселем групп. Если шеллы не помещаются, UV остаются без изменений.',
+    'Pack at the exact Texel Group densities. Shells in a UV stack or fixed Shell Group share one scale, so the density applies to them as a whole. If the shells do not fit, all shells are reduced evenly, as little as possible. If they fit, the search continues for a more compact layout until the time or iteration limit or Stop.': 'Пакует с заданным текселем групп. Шеллы UV-стека или закреплённой Shell Group масштабируются вместе, поэтому тексель задаётся для них в целом. Если шеллы не помещаются, все шеллы равномерно уменьшаются, насколько это необходимо. Если помещаются, поиск более компактной раскладки идёт до лимита времени, итераций или остановки.',
     'Shell Groups': 'Группы шеллов',
     'Texture Transfer': 'Настройки переноса текстур',
     'Transfer & Connect Textures': 'Перенести и подключить текстуры',
@@ -112,8 +112,8 @@ TOOLTIPS = {
     'Preserve existing UV seams, cut selected and hard edges, Unfold without pins, then Orient Shells and pack.\nH/V pins are not assigned automatically. Existing pins are removed.': 'Сохранить существующие UV-швы, разрезать по выбранным и жёстким рёбрам, выполнить Unfold без пинов, затем ориентировать и упаковать шеллы.\nСуществующие пины удаляются.',
     'Cut UVs along the selected edges. UVs stay in place, H/V pins are kept.': 'Разрезать UV по выбранным рёбрам. UV остаются на месте, H/V-пины сохраняются.',
     'Sew the selected UV seams. The smaller shell moves to the larger one, H/V pins are kept.': 'Сшить UV по выбранным швам. Меньший шелл придвигается к большему, H/V-пины сохраняются.',
-    'Unfold the selection. Shift + wheel pins make Unfold affect the entire shell.': 'Развернуть выделенные UV. С пинами Shift + колесо разворачивается весь шелл.',
-    'Reduce distortion in the selection. Shift + wheel pins make Relax affect the entire shell.': 'Уменьшить искажения выделенных UV. С пинами Shift + колесо обрабатывается весь шелл.',
+    'Unfold the selection. Right after Shift + wheel pins, Unfold affects the entire shell.': 'Развернуть выделенные UV. Сразу после пинов Shift + колесо разворачивается весь шелл.',
+    'Reduce distortion in the selection. Right after Shift + wheel pins, Relax affects the entire shell.': 'Уменьшить искажения выделенных UV. Сразу после пинов Shift + колесо обрабатывается весь шелл.',
     'Shared rotation angle for selected shells about their combined UV-vertex center.': 'Общий угол поворота выбранных шеллов вокруг центра всех их UV-вершин.',
     'Show or hide wireframe on selected shaded meshes in 3D views.\nUVs, selection and preview colors are preserved.': 'Показать или скрыть каркас выбранных мешей в 3D-видах.\nUV, выделение и цвета предпросмотра сохраняются.',
     'Show H/V pins in the UV Editor.': 'Показать пины H/V в UV Editor.',
@@ -138,7 +138,7 @@ TOOLTIPS = {
     'Stop keeping distortion on the selected meshes. Selected meshes still show it while selected.': 'Перестать сохранять искажения на выделенных мешах. Пока меши выделены, искажения на них видны.',
     'Show distortion in real time on selected visible objects and on objects marked with Apply Distortion. The UV Editor shows selected meshes or shells.': 'Показывать искажения в реальном времени на выделенных видимых объектах и на объектах, отмеченных через Apply Distortion. UV Editor показывает выделенные меши или шеллы.',
     'Show texel colors previously assigned using Show Color.': 'Показать цвета текселя, назначенные через Show Color.',
-    'Select whole visible shells inside a UV tile on the selected meshes or group.': 'Выделить целиком видимые шеллы внутри UV-тайла на выделенных мешах или группе.',
+    'Select whole visible shells inside a UV tile on the meshes shown in the UV Editor.': 'Выделить целиком видимые шеллы внутри UV-тайла на мешах, показанных в UV Editor.',
     'Point at any tile in the UV Editor and left-click. Esc or right-click cancels.': 'Наведи на любой тайл в UV Editor и нажми ЛКМ. Esc или ПКМ — отмена.',
     'Enable built-in actions and load their default keys. Apply Keymaps saves the keys.': 'Включить встроенные действия и загрузить их клавиши по умолчанию. Apply Keymaps сохраняет клавиши.',
     'Replace the marking menu with the default layout immediately.': 'Сразу заменить marking menu раскладкой по умолчанию.',
@@ -169,7 +169,7 @@ TOOLTIPS = {
     'No extra UV sets found on the selected meshes.': 'На выделенных мешах нет лишних UV-наборов.',
     'No UV shell overlaps reached 50% coverage.': 'Ни одно наложение UV-шеллов не достигло 50% покрытия.',
     'Select whole shells whose overall dimension or local polygon-strip width is below the threshold.': 'Выделить целиком шеллы, у которых общий размер или ширина отдельной полосы полигонов ниже порога.',
-    'Scale each selected small/thin shell up by the smallest factor that brings it to the threshold. Changing the selection, Min feature size or Map Size returns Find.': 'Увеличить каждый выделенный мелкий или тонкий шелл на минимальный масштаб, при котором он доходит до порога. После смены выделения, Min feature size или Map Size кнопка снова ищет.',
+    'Scale each selected small/thin shell up by the smallest factor that brings it to the threshold. Pack UVs keeps that size. Changing the selection, Min feature size or Map Size returns Find.': 'Увеличить каждый выделенный мелкий или тонкий шелл на минимальный масштаб, при котором он доходит до порога. Pack UVs сохраняет этот размер. После смены выделения, Min feature size или Map Size кнопка снова ищет.',
     'Select whole UV shells collapsed to a line or point in the current UV set.': 'Выделить шеллы, схлопнутые в линию или точку в текущем наборе UV.',
     'Find and select all hard edges without UV cuts. Use the arrows to select and frame one edge loop at a time in the viewport.': 'Найти и выделить все жёсткие рёбра без UV-швов. Стрелки выделяют и приближают каждый луп рёбер по очереди в 3D-вьюпорте.',
     'Focus the previous hard edge loop without UV cuts.': 'Приблизить предыдущий луп жёстких рёбер без UV-швов.',
@@ -209,6 +209,9 @@ TOOLTIPS = {
     'Preliminary estimate by UV groups. Fixed overlaps count once; overlaps within moving groups may affect the result.': 'Предварительная оценка по UV-группам. Фиксированные наложения считаются один раз. Наложения в подвижных группах могут влиять на оценку.',
     "Show or hide this group's shells only in the UV Editor. The 3D model remains visible.": 'Показать или скрыть шеллы группы в UV Editor. Модель остаётся видимой в 3D.',
     'Change the group color.': 'Изменить цвет группы.',
+    'Drag to change the height of the list.': 'Потяни, чтобы изменить высоту списка.',
+    'Add the selected shells to this group.': 'Добавить выделенные шеллы в эту группу.',
+    'Add the selected shells to this group and give them its texel density at the Packing Map Size.': 'Добавить выделенные шеллы в эту группу и назначить им её тексель при Map Size из Packing.',
     'Target density in px/unit for both Density modes. Packing fits the layout with a shared scale. Hover to see current density.': 'Целевой тексель в пикселях на единицу при любом положении Density. Раскладка масштабируется целиком. Наведи курсор, чтобы узнать текущий тексель.',
     'Toggle shell colors by group. This is independent of shell visibility (the eye in each row).': 'Показать цвета групп. Видимость шеллов регулируется значком глаза в каждой строке.',
     'New group from the selected shells. With nothing selected, creates an empty group.': 'Создать группу из выделенных шеллов. Если ничего не выделено, создаётся пустая группа.',
@@ -249,7 +252,7 @@ TOOLTIPS = {
     'Click to record a new mouse shortcut. Esc cancels.': 'Записать новое сочетание с кнопкой мыши. Esc отменяет запись.',
     'Enable or disable this shortcut immediately.': 'Включить или отключить сочетание сразу.',
     'Add a UV set to preserve': 'Добавить набор UV, который нужно сохранить.',
-    'The first tag is the target UV set for cleanup. Additional tags protect existing UV sets without changing their UVs. Distortion threshold is fixed at 5%.': 'Первый тег задаёт целевой UV-набор. Остальные теги защищают соответствующие наборы и их UV. Порог искажений составляет 5%.',
+    'The first tag is the target UV set for cleanup. Additional tags protect existing UV sets without changing their UVs. Shells with up to 5% distortion are preferred. The others come from the set with the best layout.': 'Первый тег задаёт целевой UV-набор. Остальные теги защищают соответствующие наборы и их UV. Сначала берутся шеллы с искажением до 5%, остальные — из набора с лучшей развёрткой.',
     'Check selected meshes or groups, merge suitable shells into the UV set from the first Keep sets tag, and delete unprotected UV sets. The entire operation supports Undo.': 'Проверить выбранные меши или группы, объединить подходящие шеллы в первый защищённый UV-набор и удалить остальные незащищённые наборы. Поддерживается Undo.',
     'Tooltip language': 'Язык подсказок',
     'Unpin section': 'Открепить раздел.',
@@ -306,8 +309,8 @@ TOOLTIPS = {
 _PATTERNS = tuple((re.compile(source), target) for source, target in (
     (r'Find folds within shells and overlapping shells with less than (\d+%) agreement of their combined UV area\.\nMatching stacks and touching borders are ignored\. Click again to stop\.',
      r'Найти складки внутри шеллов и наложения с совпадением площади менее \1.\nСовпадающие стаки и соприкасающиеся границы пропускаются. Нажми ещё раз, чтобы остановить проверку.'),
-    (r'Relax selected UVs only along ([UV]) \((?:horizontal|vertical)\)\. The other coordinate stays fixed\. Shift \+ wheel pins process the entire affected shell; otherwise only selected UVs change\.',
-     r'Уменьшить искажения вдоль оси \1. Другая координата сохраняется. С пинами, назначенными через Shift + колесо, обрабатывается весь шелл. В остальных случаях меняются выбранные UV.'),
+    (r'Relax selected UVs only along ([UV]) \((?:horizontal|vertical)\)\. The other coordinate stays fixed\. Right after Shift \+ wheel pins, the entire shell changes; otherwise only selected UVs do\.',
+     r'Уменьшить искажения вдоль оси \1. Другая координата сохраняется. Сразу после пинов Shift + колесо обрабатывается весь шелл. В остальных случаях меняются выбранные UV.'),
     (r'Flip each selected shell along ([UV]) around its center\.', r'Отразить каждый выбранный шелл по оси \1 относительно его центра.'),
     (r'Flip selected UV shells (?:horizontally|vertically) along ([UV])\.', r'Отразить выбранные UV-шеллы по оси \1.'),
     (r'Assigned originals: (\d+) UV shells', r'Назначено оригиналов (UV-шеллов): \1'),
@@ -412,6 +415,13 @@ _MESSAGES = {
     '{n} small groups redistributed': 'перераспределено малых групп: {}',
     '{n} shells moved closer to their groups': 'придвинуто шеллов к своим группам: {}',
     'grid {n}': 'сетка {}',
+    'Texel Groups did not fit. All shells reduced evenly to {n}%.': 'Группы не поместились. Все шеллы равномерно уменьшены до {}%.',
+    'Texel Groups kept': 'Тексель групп сохранён',
+    'layout bounds {n}%': 'габарит раскладки {}%',
+    'Texel Groups, set → packed:': 'Тексель групп, задан → получен:',
+    '{}: {n} → {n} px/unit': '{}: {} → {} пикс./ед.',
+    'Packed without their groups because the mesh was edited: {}. Add these shells to the groups again.':
+        'Упакованы без групп, потому что меш изменился: {}. Добавь эти шеллы в группы заново.',
     'Resumed': 'продолжено',
     'Preparing…': 'Подготовка…',
     'Reading UV shells…': 'Чтение UV-шеллов…',
@@ -441,6 +451,10 @@ _MESSAGES = {
     'Iterations: {n}': 'Итерации: {}',
     'Layouts: {n}': 'Раскладки: {}',
     'Improvements: {n}': 'Улучшения: {}',
+    'Texel: {n}%': 'Тексель: {}%',
+    'Layout bounds: {n}%': 'Габарит: {}%',
+    'With Keep Texel Groups, Texel is the reached share of the set density. When it is reached, the search continues for a more compact layout: Layout bounds is its share of the UV area.':
+        'С Keep Texel Groups «Тексель» — достигнутая доля заданного текселя. Когда он достигнут, поиск продолжается, чтобы сделать раскладку компактнее: «Габарит» — её доля в UV-области.',
     'Elapsed: {n} s': 'Прошло: {} с',
     'No complete layout yet. Stopping now leaves UVs unchanged.':
         'Полной раскладки пока нет. Если остановить сейчас, UV не изменятся.',
@@ -475,6 +489,8 @@ _MESSAGES = {
     'Choose the output folder and convert the selected files. Files with the same name there are replaced.':
         'Выбрать папку и конвертировать выбранные файлы. Файлы с теми же именами в ней будут заменены.',
     'The output would replace its source file. Choose another folder.': 'Результат заменил бы исходный файл. Выбери другую папку.',
+    '{} already belongs to another texture. Convert this file to another folder.':
+        'Имя {} уже занято другой текстурой. Конвертируй этот файл в другую папку.',
     'Assigned {n} maps. Undo restores all assignments.': 'Назначено карт: {}. Undo вернёт все назначения.',
     '{n} map to review': 'Карт на проверку: {}',
     '{n} maps to review': 'Карт на проверку: {}',
@@ -675,6 +691,10 @@ _MESSAGES = {
     # Errors: groups
     'This place is already taken.': 'Это место уже занято.',
     'Select an existing UV group.': 'Выбери существующую UV-группу.',
+    'This group comes from a referenced scene. Change it there, or add its shells to a group of this scene.':
+        'Эта группа из сцены, подключённой через reference. Измени её там или добавь её шеллы в группу этой сцены.',
+    'From a referenced scene: read-only here. Double-click: select the shells.':
+        'Из сцены, подключённой через reference: здесь только для чтения. Двойной клик: выделить шеллы.',
     'Select UV shells to add to the group.': 'Выдели UV-шеллы, чтобы добавить их в группу.',
     'Unknown UV group type.': 'Неизвестный тип UV-группы.',
     'Enter a group name.': 'Введи имя группы.',
@@ -689,9 +709,6 @@ _MESSAGES = {
     'No measurable group shells in the current UV sets.': 'В текущих UV-наборах нет измеримых шеллов группы.',
     'Unsupported UV group format: {}': 'Неподдерживаемый формат UV-групп: {}',
     'Cannot read saved UV groups: {}': 'Не удалось прочитать сохранённые UV-группы: {}',
-    'Topology changed. Remove stale group members before adding shells.':
-        'Топология изменилась. Убери устаревшие шеллы из группы, прежде чем добавлять новые.',
-    'Topology changed for group "{}". Reassign its shells.': 'Топология изменилась для группы «{}». Назначь её шеллы заново.',
     'A UV shell crosses group boundaries. Reassign the complete shell: {}':
         'UV-шелл пересекает границы групп. Назначь шелл целиком: {}',
     'Select a group in the list.': 'Выбери группу в списке.',
@@ -824,13 +841,9 @@ _MESSAGES = {
         'Выдели только один инстанс каждого меша: у инстансов общие UV-координаты.',
     'Select visible UV shells with a valid polygon surface.': 'Выдели видимые UV-шеллы с корректной полигональной поверхностью.',
     'Tail size must be between 0 and 32.': 'Размер хвоста должен быть от 0 до 32.',
-    'Keep Texel Groups: a shell does not fit in the selected UV area at the requested density.':
-        'Keep Texel Groups: шелл не помещается в выбранную UV-область при заданном текселе.',
     'No complete layout found. Increase search time or iteration limit, or reduce spacing.':
         'Полная раскладка не найдена. Увеличь время поиска или лимит итераций либо уменьши отступ.',
     'Packing requires UVs on every polygon: {}': 'Для упаковки нужны UV на каждом полигоне: {}',
-    'Keep Texel Groups: no complete layout found at the requested densities. UVs were not changed.':
-        'Keep Texel Groups: полная раскладка с заданным текселем не найдена. UV не изменены.',
     'UV group settings changed during packing. Run packing again.': 'Настройки UV-групп изменились во время упаковки. Запусти упаковку заново.',
     'UV Editor visibility changed during packing. Run packing again.': 'Видимость в UV Editor изменилась во время упаковки. Запусти упаковку заново.',
     'Fixed shell visibility changed during packing. Run packing again.':
@@ -855,8 +868,6 @@ _MESSAGES = {
     'Invalid UV area coordinates.': 'Недопустимые координаты UV-области.',
     'The packing library is damaged.': 'Библиотека упаковки повреждена.',
     'Invalid UV overlap coordinates.': 'Недопустимые координаты UV-наложений.',
-    'Keep Texel Groups: a fixed Shell Group or UV stack has incompatible texel densities.':
-        'Keep Texel Groups: в закреплённой Shell Group или UV-стаке несовместимый тексель.',
     'A fixed Shell Group or UV stack has incompatible Texel Group targets. Match its relative densities first, or use R and separate the overlaps.':
         'В закреплённой Shell Group или UV-стаке несовместимые цели Texel Groups. Сначала выровняй их относительный тексель или используй R и разведи наложения.',
     'A packing search is already running.': 'Поиск упаковки уже идёт.',

@@ -158,7 +158,8 @@ def _plan(path, selected_uvs):
     u, v = fn.getUVs(uv_set)
     if not len(u):
         return None
-    _, shell_ids = fn.getUvShellsIds(uv_set)
+    from uv_straight_groups import uv_shells
+    _, shell_ids = uv_shells(fn, uv_set)
     selected_shells = (None if selected_uvs is None else
                        {shell_ids[index] for index in selected_uvs
                         if 0 <= index < len(shell_ids)})

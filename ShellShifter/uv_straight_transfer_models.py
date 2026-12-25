@@ -144,6 +144,8 @@ class TransferSettings:
     overlap_tolerance_degrees: float = 1.0
     background: tuple[float, float, float] = (0.5, 0.5, 1.0)
     output_bit_depth: int = 0  # Per-texture automatic depth; explicit 8/16 also supported.
+    auto_input_sign: bool = False
+    output_format: str = "png"
 
 
 @dataclass(frozen=True)

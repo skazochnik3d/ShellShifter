@@ -3,10 +3,12 @@
 Face colors are drawn by the live VP2 layer instead of mesh color sets: color
 sets on a mesh with history add nodes that Maya's Undo does not know about.
 """
+from functools import lru_cache
 from operator import itemgetter
 from types import SimpleNamespace
 import numpy as np
 import maya.api.OpenMaya as om
+import maya.api.OpenMayaRender as omr
 import maya.api.OpenMayaUI as omui
 import maya.cmds as cmds
 import uv_straight_live_draw_state as state
@@ -88,28 +90,103 @@ def build_mesh(path, items, edges=True):
                 parts.append(part(shown_corners[mask]*len(normals) + corner_normal[mask], 1)[1])
                 parts[-1].color = color
                 parts[-1].rgba = tuple(palette[color])
+    corners = mesh_corners(fn, polygon_sizes, polygon_vertices, corner_face, corners, points, extent) if edges else None
     return SimpleNamespace(parts=parts, faces=faces, face_list=faces.tolist(), keep=keep, inverse=inverse.reshape(-1),
                            palette=palette if len(palette) <= BUCKETS else None,
-                           edges=polygon_edges(fn, polygon_sizes, polygon_vertices, face_color >= 0, points, extent)
-                           if edges else None)
+                           corners=corners,
+                           edges=polygon_edges(corners, np.repeat(face_color >= 0, corners.sizes)) if edges else None)
 
 
-def polygon_edges(fn, polygon_sizes, polygon_vertices, colored, points, extent):
-    """Line pairs for the polygon edges of colored faces: the layer hides Maya's own wireframe."""
+def mesh_corners(fn, polygon_sizes, polygon_vertices, triangle_faces, triangles, points, extent):
+    """Arrays shared by all lines and highlights of one mesh, so a new selection does not read its geometry again."""
     sizes = np.array(polygon_sizes, dtype=np.int64)
     starts = np.cumsum(sizes) - sizes
     following = np.arange(len(polygon_vertices)) + 1
     following[starts + sizes - 1] = starts
-    shown = np.repeat(colored, sizes)
-    vertices = np.array(polygon_vertices, dtype=np.int64)
-    a, b = vertices[shown], vertices[following][shown]
-    pairs = np.unique(np.sort(np.stack((a, b), axis=1), axis=1), axis=0)
-    if not len(pairs):
-        return None
     # Slightly above the colored layer, so the lines win the depth test.
     normals = np.array(fn.getVertexNormals(False, om.MSpace.kWorld), dtype=np.float64).reshape(-1, 3)
-    lifted = points + normals*(max(extent, 1.)*4e-6)
-    return om.MPointArray(lifted[pairs.reshape(-1)].tolist())
+    return SimpleNamespace(sizes=sizes, following=following, vertices=np.array(polygon_vertices, dtype=np.int64),
+                           triangle_faces=triangle_faces, triangles=triangles,
+                           points=points + normals*(max(extent, 1.)*4e-6))
+
+
+def polygon_edges(corners, shown):
+    """Line pairs for the polygon edges that start at the shown corners: the layer hides Maya's own lines."""
+    a, b = corners.vertices[shown], corners.vertices[corners.following[shown]]
+    count = len(corners.points)
+    pairs = np.unique(np.minimum(a, b)*count + np.maximum(a, b))
+    if not len(pairs):
+        return None
+    return om.MPointArray(corners.points[np.stack((pairs // count, pairs % count), axis=1).reshape(-1)].tolist())
+
+
+# Selected component -> primitive, Maya's color name and the mesh attribute with its point size.
+HIGHLIGHTS = {om.MFn.kMeshMapComponent: (omr.MUIDrawManager.kPoints, 'polyUV', '.uvSize'),
+              om.MFn.kMeshVertComponent: (omr.MUIDrawManager.kPoints, 'polyVertex', '.vertexSize'),
+              om.MFn.kMeshEdgeComponent: (omr.MUIDrawManager.kLines, 'polyEdge', None),
+              om.MFn.kMeshPolygonComponent: (omr.MUIDrawManager.kTriangles, 'polyFace', None)}
+
+
+def selected_components():
+    """{shape: {component type: ids}}"""
+    result = {}
+    selection = om.MGlobal.getActiveSelectionList()
+    for index in range(selection.length()):
+        try:
+            path, component = selection.getComponent(index)
+        except (RuntimeError, TypeError):
+            continue  # Not a DAG object.
+        if component.apiType() not in HIGHLIGHTS:
+            continue
+        if path.node().hasFn(om.MFn.kTransform):
+            path.extendToShape()
+        ids = om.MFnSingleIndexedComponent(component)
+        result.setdefault(path.fullPathName(), {}).setdefault(component.apiType(), []).extend(
+            range(ids.getCompleteData()) if ids.isComplete else ids.getElements())
+    return result
+
+
+@lru_cache(maxsize=256)
+def _solve_color(rgb, shown):
+    """shown: what the view transform makes of rgb; as a cache key it follows a changed transform."""
+    def linear(value):
+        return max(0., min(1., value))**2.2 + .002
+    best, value = (max(abs(a - b) for a, b in zip(shown, rgb)), rgb), [max(linear(v), .001) for v in rgb]
+    for _ in range(60):
+        shown = cmds.colorManagementConvert(toDisplaySpace=value)
+        best = min(best, (max(abs(a - b) for a, b in zip(shown, rgb)), tuple(value)))
+        if best[0] < .004:
+            break
+        value = [min(v*(linear(a)/linear(b))**1.2, 64.) for v, a, b in zip(value, rgb, shown)]
+    return best[1]
+
+
+def screen_color(rgb):
+    """The color that looks like rgb after the view transform: Maya draws its own wires and highlight past it."""
+    rgb = tuple(map(float, rgb))
+    return om.MColor(_solve_color(rgb, tuple(cmds.colorManagementConvert(toDisplaySpace=rgb))))
+
+
+def highlight(path, corners, kind, ids):
+    """Selected components of one type in the look Maya gives them: UV and vertex points, edges, stippled faces."""
+    mode, color, size = HIGHLIGHTS[kind]
+    fn = om.MFnMesh(path)
+    if kind == om.MFn.kMeshEdgeComponent:
+        ids = [vertex for edge in ids if edge < fn.numEdges for vertex in fn.getEdgeVertices(edge)]
+    ids = np.array(ids, dtype=np.int64)
+    if kind == om.MFn.kMeshPolygonComponent:
+        ids = corners.triangles[np.isin(corners.triangle_faces, ids)]
+    elif kind == om.MFn.kMeshMapComponent:
+        uv_counts, uv_ids = fn.getAssignedUVs(fn.currentUVSetName())
+        mapped = np.repeat(np.array(uv_counts, dtype=np.int64) == corners.sizes, corners.sizes)
+        ids = corners.vertices[mapped][np.isin(np.array(uv_ids, dtype=np.int64), ids)]
+    used = np.zeros(len(corners.points), dtype=bool)
+    used[ids] = True
+    index = None if mode == omr.MUIDrawManager.kPoints else om.MUintArray((np.cumsum(used) - 1)[ids].tolist())
+    rgb = cmds.colorIndex(cmds.displayColor(color, query=True, active=True), query=True)  # None in batch Maya.
+    return SimpleNamespace(mode=mode, points=om.MPointArray(corners.points[used].tolist()), index=index,
+                           color=screen_color(rgb or (1., 1., 1.)),
+                           size=cmds.getAttr(path.fullPathName() + size) + 1. if size else 1.)  # As wide as Maya's.
 
 
 def recolor(drawn, items):
@@ -147,6 +224,7 @@ class LiveViewportPreview:
         self.face_payload = None
         self.distortion_cache = {}
         self.wire = True       # mesh lines over the colors; Distortion shows none
+        self.selected = None   # selected_components(); None: read again on the next show()
 
     def _wire(self, wire):
         if wire != self.wire:
@@ -238,8 +316,30 @@ class LiveViewportPreview:
                 drawn = None
             self.groups[shape] = (items, drawn)
             changed = True
-        if changed:
+        if self._highlight() or changed:
             self._publish()
+
+    def _highlight(self):
+        """Repeat Maya's selection highlight and wireframe color over the layer, which hides them."""
+        if self.selected is None:
+            self.selected = selected_components()
+        changed = False
+        for shape, (_, drawn) in self.groups.items():
+            if drawn is None or not self.wire:
+                continue
+            path, chosen = self.face_paths[shape], self.selected.get(shape, {})
+            look = (chosen, omr.MGeometryUtilities.displayStatus(path), tuple(omr.MGeometryUtilities.wireframeColor(path)))
+            if getattr(drawn, 'look', None) == look:
+                continue
+            drawn.look = look
+            drawn.active = look[1] != omr.MGeometryUtilities.kDormant
+            drawn.wire_color = screen_color(look[2][:3])
+            try:
+                drawn.highlights = [highlight(path, drawn.corners, kind, ids) for kind, ids in chosen.items()]
+            except (RuntimeError, ValueError, IndexError):  # The mesh changed under an old selection.
+                drawn.highlights = []
+            changed = True
+        return changed
 
     def _forget(self, shape):
         for callback in self.watches.pop(shape, ()):

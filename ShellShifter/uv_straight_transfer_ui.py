@@ -192,6 +192,34 @@ def run(prepare):
         _active=None;dialog.deleteLater()
 
 
+def input_signs(result,settings):
+    """Status line with the green-channel directions used for the input normal maps."""
+    signs=sorted({('+Y' if o['input_green_sign']>0 else '−Y')+
+                  (' (fallback)' if settings.auto_input_sign and not o.get('estimated_green_sign') else '')
+                  for row in result['materials'] for o in row['outputs'].values() if 'input_green_sign' in o})
+    return '\nInput normals: '+' · '.join(signs) if signs else ''
+
+
+class TransferPanel(QtWidgets.QWidget):
+    """Keep the rows at their natural height while the palette resizes."""
+    def __init__(self, window):
+        super().__init__()
+        self._window = window
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() in (QtCore.QEvent.LayoutRequest, QtCore.QEvent.Resize, QtCore.QEvent.Show):
+            layout = self.layout()
+            if layout is not None and self.isVisible():
+                height = max(layout.minimumSize().height(), layout.totalHeightForWidth(self.width()))
+                if height != self.minimumHeight():
+                    self.setMinimumHeight(height)
+                    reflow = getattr(self._window, 'reflow_palette', None)
+                    if reflow:
+                        reflow(self)
+        return result
+
+
 class TransferControls:
     def __init__(self,window,layout,resolution,enabled,spacing):
         from uv_straight_preview import DisplaySwitch
@@ -199,7 +227,7 @@ class TransferControls:
         self.window=window;self.enabled=enabled;self.spacing=spacing;self.controls={};self.rows=[]
         self.excluded=set();self.callbacks=[];self.node_callbacks=[];self.dirty=False
         self.icons={color:indicator_icon(color) for color in INDICATOR_COLORS}
-        self.panel=QtWidgets.QWidget();self.panel.setObjectName('ssTextureTransferControls')
+        self.panel=TransferPanel(window);self.panel.setObjectName('ssTextureTransferControls')
         self.panel.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Maximum)
         content=QtWidgets.QVBoxLayout(self.panel);content.setContentsMargins(0,5,0,0);content.setSpacing(6)
         content.setAlignment(QtCore.Qt.AlignTop)
@@ -237,16 +265,25 @@ class TransferControls:
         height.valueChanged.connect(lambda value:width.setValue(value) if linked.isChecked() else None)
         linked.toggled.connect(lambda checked:height.setValue(width.value()) if checked else None)
         resolution.valueChanged.connect(width.setValue)
-        advanced=QtWidgets.QToolButton();advanced.setText('Normal Map Settings');advanced.setCheckable(True)
+        advanced=QtWidgets.QToolButton();advanced.setText('Normal Map && Output Settings');advanced.setCheckable(True)
         advanced.setToolTip('Configure green-channel direction and storage format for input and output normal maps.')
         advanced.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon);advanced.setArrowType(QtCore.Qt.RightArrow)
         content.addWidget(advanced);options=QtWidgets.QWidget();options_layout=QtWidgets.QGridLayout(options);options_layout.setContentsMargins(0,0,0,0)
         for line,(title,sign_key,packing_key) in enumerate((('Input','InputSign','InputRG'),('Output','OutputSign','OutputRG'))):
             options_layout.addWidget(QtWidgets.QLabel(title), line * 2, 0, 1, 2)
             system=QtWidgets.QComboBox();system.addItem('+Y (OpenGL)',1);system.addItem('−Y (DirectX)',-1)
+            if line==0:
+                system.insertItem(0,'Auto (+Y)',2)
+                system.insertItem(1,'Auto (−Y)',-2)
             system.setAccessibleName(title + ' normal-map direction')
             system.setToolTip('Normal-map green-channel direction: +Y (OpenGL) or −Y (DirectX).')
-            system.setCurrentIndex(max(0,system.findData(int(saved(sign_key,1)))))
+            if line==0:
+                sign_key='InputSignMode'
+                choice=int(saved(sign_key,saved('InputSign',2)))  # An earlier explicit choice stays explicit.
+                system.setToolTip('Auto estimates Y from the texture; when unsure, it uses the direction in brackets. Choose an explicit direction for known bakes.')
+            else:
+                choice=int(saved(sign_key,1))
+            system.setCurrentIndex(max(0,system.findData(choice)))
             system.currentIndexChanged.connect(lambda index,key=sign_key,box=system:cmds.optionVar(intValue=(PREFIX+key,box.currentData())))
             codec=QtWidgets.QComboBox();codec.addItem('RGB',False);codec.addItem('BC5 / RG',True);codec.setCurrentIndex(int(bool(saved(packing_key,False))))
             codec.setToolTip('Normal-map format: three RGB channels or two RG channels with blue reconstruction.')
@@ -254,13 +291,23 @@ class TransferControls:
             codec.setAccessibleName(title + ' normal-map format')
             options_layout.addWidget(system, line * 2 + 1, 0)
             options_layout.addWidget(codec, line * 2 + 1, 1)
-            self.controls[sign_key]=system;self.controls[packing_key]=codec
+            self.controls['InputSign' if line==0 else 'OutputSign']=system;self.controls[packing_key]=codec
         note=WrappingLabel('Changing the normal map format creates a compatible material copy.')
         note.setToolTip("Changing a material's normal-map format creates a compatible copy.")
         options_layout.addWidget(note, 4, 0, 1, 2)
         options.hide();advanced.toggled.connect(options.setVisible)
         advanced.toggled.connect(lambda checked:advanced.setArrowType(QtCore.Qt.DownArrow if checked else QtCore.Qt.RightArrow))
         content.addWidget(options)
+        fmt=QtWidgets.QComboBox()
+        fmt.addItem('PNG','png')
+        fmt.addItem('PSD','psd')
+        fmt.setToolTip('Output file format. PSD is saved flattened, without layers.')
+        fmt.setAccessibleName('Transfer output format')
+        fmt.setCurrentIndex(max(0,fmt.findData(saved('OutputFormat','png'))))
+        fmt.currentIndexChanged.connect(lambda index:cmds.optionVar(stringValue=(PREFIX+'OutputFormat',fmt.currentData())))
+        self.controls['OutputFormat']=fmt
+        options_layout.addWidget(QtWidgets.QLabel('Output file'),5,0)
+        options_layout.addWidget(fmt,5,1)
         path_label = QtWidgets.QLabel('Save Path')
         content.addWidget(path_label)
         row = QtWidgets.QHBoxLayout()
@@ -278,11 +325,11 @@ class TransferControls:
             if selected:folder.setText(selected);cmds.optionVar(stringValue=(PREFIX+'Directory',selected))
         browse.clicked.connect(choose);row.addWidget(folder,1);row.addWidget(browse);content.addLayout(row);self.controls['Directory']=folder
         open_folder=QtWidgets.QPushButton('Open Output Folder')
-        open_folder.setToolTip('Open the selected folder. Output PNGs are saved directly into it with unique names.')
+        open_folder.setToolTip('Open the selected folder. Output textures are saved directly into it with unique names.')
         open_folder.clicked.connect(lambda:QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(Path(folder.text()).expanduser().resolve()))))
         content.addWidget(open_folder)
-        hint=WrappingLabel('GPU (OpenCL) · PNG: source bit depth · Gap padding · 4× sampling.')
-        hint.setToolTip('Transfer runs on the GPU. If OpenCL is unavailable, CPU is used and the report explains why. Bit depth is preserved per source map; mixed UDIMs use the highest depth. Padding rounds up to whole pixels. Input: 8/16-bit PNG/TIFF, TGA and JPEG. TIFF without alpha or float channels.')
+        hint=WrappingLabel('GPU (OpenCL) · PNG/PSD: source bit depth · Gap padding · 4× sampling.')
+        hint.setToolTip('Transfer runs on the GPU. If OpenCL is unavailable, CPU is used and the report explains why. Bit depth is preserved per source map; mixed UDIMs use the highest depth. Padding rounds up to whole pixels. Input: 8/16-bit PNG/TIFF/PSD (merged), TGA and JPEG. TIFF without alpha or float channels.')
         content.addWidget(hint)
         self.button=ActionButton('Transfer && Connect Textures','texture_transfer');self.button.clicked.connect(self.perform)
         self.button.setToolTip('Transfer available maps of enabled materials from source UVs to repacked UVs and connect the new files. Individual map errors produce warnings; other maps are saved. Yellow Ready with Warnings indicates partial availability. Gray materials are excluded. Other materials are preserved.')
@@ -348,14 +395,19 @@ class TransferControls:
         tree=self.controls['materials']
         self.button.setEnabled(any(tree.topLevelItem(i).data(0,ACTIVE_ROLE)
                                    for i in range(tree.topLevelItemCount())))
+    def transfer_settings(self):
+        c=self.controls
+        direction=c['InputSign'].currentData()
+        return TransferSettings(c['Width'].value(),c['Height'].value(),1 if direction>0 else -1,c['OutputSign'].currentData(),
+                                  bool(c['InputRG'].currentData()),bool(c['OutputRG'].currentData()),math.ceil(self.spacing.value()),4,
+                                  output_bit_depth=0,auto_input_sign=abs(direction)==2,output_format=c['OutputFormat'].currentData())
+
     def perform(self):
         from uv_straight_transfer import prepare
         c=self.controls;tree=c['materials']
         selected=[tree.topLevelItem(i).data(0,QtCore.Qt.UserRole) for i in range(tree.topLevelItemCount())
                   if tree.topLevelItem(i).data(0,ACTIVE_ROLE)]
-        settings=TransferSettings(c['Width'].value(),c['Height'].value(),c['InputSign'].currentData(),c['OutputSign'].currentData(),
-                                  bool(c['InputRG'].currentData()),bool(c['OutputRG'].currentData()),math.ceil(self.spacing.value()),4,
-                                  output_bit_depth=0)
+        settings=self.transfer_settings()
         directory=c['Directory'].text();cmds.optionVar(stringValue=(PREFIX+'Directory',directory))
         try:
             result=run(lambda:prepare(selected,settings,directory,progress=preparation_progress))
@@ -363,10 +415,10 @@ class TransferControls:
                 count=sum(len(output['files']) for row in result['materials'] for output in row['outputs'].values())
                 connected=sum(row.get('connected',False) for row in result['materials'])
                 label='Transfer completed with warnings' if result.get('warnings') else 'Transfer complete'
-                self.status.setText(label+': {} materials, {} PNG files.\n{}\n{}'.format(connected,count,
+                self.status.setText(label+': {} materials, {} texture files.{}\n{}\n{}'.format(connected,count,input_signs(result,settings),
                                     result.get('compute',{}).get('device','CPU'),result['directory']))
                 details='\n'.join(item['material']+': '+item['reason'] for item in result.get('warnings',()))
-                self.status.setToolTip('Connected materials: {}, PNG files: {}.\n{}\n{}'.format(connected,count,result['directory'],details))
+                self.status.setToolTip('Connected materials: {}, texture files: {}.\n{}\n{}'.format(connected,count,result['directory'],details))
                 self.refresh()
             return result
         except Exception as error:

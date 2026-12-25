@@ -6,6 +6,7 @@ import os
 import time
 from uv_straight_deps import np
 last_run={}
+GUIDED_STEPS=60
 
 
 def warmup(positions, neighbors, locked, stiff_edges, anchors, anchor_weight,
@@ -24,7 +25,8 @@ def warmup(positions, neighbors, locked, stiff_edges, anchors, anchor_weight,
     triangles=np.array([[index[i] for i in tri] for tri in orientation],dtype=int).reshape(-1,3)
     signs=np.array([v[0] for v in orientation.values()]);minimum=np.array([v[1] for v in orientation.values()])
     span=max(float(np.ptp(p,axis=0).max()),1e-12);stable=0;completed=0
-    incident = None
+    incident = None;best = None;since = 0
+    corners_of, sign_of, floor_of, free_of = triangles.tolist(), signs.tolist(), minimum.tolist(), free.tolist()
     for iteration in range(iterations):
         check=adaptive and iteration>=19 and iteration%5==4
         previous=p.copy() if check else None
@@ -43,48 +45,179 @@ def warmup(positions, neighbors, locked, stiff_edges, anchors, anchor_weight,
                 if stable>=3:break
             continue
         stable=0
+        if adaptive:
+            # Folds that repairs cannot remove used to run every iteration for nothing.
+            count_bad=int(bad.sum())
+            if best is None or count_bad<best:best=count_bad;since=iteration
+            elif iteration-since>=40:break
         # Repairs may affect the following triangle. Preserve the original
         # Gauss-Seidel order rather than correcting all bad faces in parallel.
         if incident is None:
             incident = [[] for _ in ids]
-            for row, corners in enumerate(triangles):
+            for row, corners in enumerate(corners_of):
                 for v in corners:
                     incident[v].append(row)
         pending = np.flatnonzero(bad).tolist()
+        # Plain floats: NumPy calls on single triangles dominated folded shells.
+        bad = bad.tolist();q = p.tolist()
         while pending:
             row = heapq.heappop(pending)
-            tri,sign,floor = triangles[row],signs[row],minimum[row]
-            pa,pb,pc=p[tri];area=sign*((pb[0]-pa[0])*(pc[1]-pa[1])-(pb[1]-pa[1])*(pc[0]-pa[0]))
+            tri,sign,floor = corners_of[row],sign_of[row],floor_of[row]
+            (ax,ay),(bx,by),(cx,cy) = (q[i] for i in tri)
+            area=sign*((bx-ax)*(cy-ay)-(by-ay)*(cx-ax))
             if area>=floor:continue
-            gradient=np.array([[pb[1]-pc[1],pc[0]-pb[0]],
-                               [pc[1]-pa[1],pa[0]-pc[0]],
-                               [pa[1]-pb[1],pb[0]-pa[0]]])
-            gradient*=free[tri];denom=float(np.sum(gradient**2))
+            gradient=[(gx*free_of[i][0],gy*free_of[i][1]) for i,(gx,gy) in
+                      zip(tri,((by-cy,cx-bx),(cy-ay,ax-cx),(ay-by,bx-ax)))]
+            denom=0.
+            for gx,gy in gradient:denom+=gx*gx;denom+=gy*gy
             if denom<1e-16:continue
-            amount=min((floor-area)/denom,.25)
-            for n,i in enumerate(tri):
-                p[i]+=.35*amount*sign*gradient[n]
+            amount=.35*min((floor-area)/denom,.25)*sign
+            for i,(gx,gy) in zip(tri,gradient):
+                q[i][0]+=amount*gx;q[i][1]+=amount*gy
                 for other in incident[i]:
                     if other>row and not bad[other]:
                         bad[other] = True
                         heapq.heappush(pending,other)
+        p = np.array(q)
     if diagnostics is not None:diagnostics['warmup_iterations']=completed
     return {i:list(p[index[i]]) for i in ids}
 
 
+def inverse_factor(matrix):
+    """Inverse of the Cholesky factor of a symmetric positive definite matrix.
+
+    LAPACK's threaded inv is 10-20 times slower on the 80-1000 rows used here, and
+    inverting halves of the matrix itself loses the long strips to rounding.
+    """
+    def invert(lower):
+        count = len(lower)
+        if count <= 32:
+            return np.linalg.inv(lower)
+        half = count//2
+        result = np.zeros_like(lower)
+        first = result[:half, :half] = invert(lower[:half, :half])
+        second = result[half:, half:] = invert(lower[half:, half:])
+        result[half:, :half] = -second @ (lower[half:, :half] @ first)
+        return result
+    return invert(np.linalg.cholesky(matrix))
+
+
 def direct_system(labels,mask,degree,a,b,weights):
-    """Reuse a small SPD inverse across local/global iterations; large maps use CG."""
+    """Reuse one SPD inverse across local/global iterations; large maps use CG."""
     count=len(mask);free=np.flatnonzero(mask)
-    if count>96 or not len(free):return None
+    # shortcut: dense inverse up to 1024 variables (8 MB), a sparse factorization beyond that.
+    if count>1024 or not len(free):return None
     matrix=np.diag(degree)
     cross=labels[a]!=labels[b]
     np.add.at(matrix,(labels[a[cross]],labels[b[cross]]),-weights[cross])
     np.add.at(matrix,(labels[b[cross]],labels[a[cross]]),-weights[cross])
     try:
-        inverse=np.linalg.inv(matrix[np.ix_(free,free)])
+        inverse=inverse_factor(matrix[np.ix_(free,free)]);inverse=inverse.T@inverse
         if not np.isfinite(inverse).all():return None
         return free,inverse
     except np.linalg.LinAlgError:return None
+
+
+def block_solver(elements, free):
+    """Exact solver for sparse SPD systems assembled from small dense element blocks.
+
+    Breadth-first levels only touch their neighbours, so the matrix is block
+    tridiagonal: long strips give tiny blocks, square charts about sqrt(n).
+    Returns factor(blocks) -> solve(rhs); one ordering serves many factorizations.
+    """
+    count, width = len(free), elements.shape[1]
+    flat = elements.ravel()
+    starts = np.concatenate(([0], np.cumsum(np.bincount(flat, minlength=count))))
+    owner = np.argsort(flat, kind='stable') // width
+
+    def levels(start):
+        level = np.where(free, -1, -2)
+        front = np.array([start]); level[start] = 0; depth = scanned = 0
+        while True:
+            size = starts[front+1] - starts[front]
+            offset = np.repeat(starts[front] - np.cumsum(size) + size, size)
+            reach = elements[owner[offset + np.arange(size.sum())]].ravel()
+            following = np.unique(reach[level[reach] == -1])
+            if not len(following):
+                left = np.flatnonzero(level[scanned:] == -1)
+                if not len(left):
+                    return level, front
+                scanned += left[0]; following = np.array([scanned])
+            depth += 1; level[following] = depth; front = following
+
+    # Thin levels are merged: many tiny NumPy calls cost more than small dense blocks.
+    group = np.zeros(1, dtype=int); level = np.zeros(count, dtype=int)
+    if free.sum() > 48:
+        level, last = levels(np.flatnonzero(free)[0])
+        level, _ = levels(last[0])
+        group = np.empty(level.max()+1, dtype=int); block = total = 0
+        for k, size in enumerate(np.bincount(level[free])):
+            if total and total + size > 48:
+                block += 1; total = 0
+            group[k] = block; total += size
+    block = np.where(free, group[level], -1)
+    sizes = np.bincount(block[free], minlength=1); last = len(sizes)-1
+    if (sizes.astype(float)**2).sum() > 2.5e7:
+        # shortcut: past about 30 000 UVs in one shell the blocks outgrow memory, so iterate there.
+        return lambda blocks: _conjugate_gradients(elements, blocks, free)
+    order = np.argsort(np.where(free, block, last+1), kind='stable')[:sizes.sum()]
+    begin = np.concatenate(([0], np.cumsum(sizes)))
+    local = np.zeros(count, dtype=int); local[order] = np.arange(len(order)) - begin[block[order]]
+    row, col = np.repeat(elements, width, axis=1).ravel(), np.tile(elements, width).ravel()
+    keep = np.flatnonzero(free[row] & free[col] & (block[row] >= block[col]))
+    row, col = row[keep], col[keep]
+    kind = 2*block[row] + (block[row] > block[col])
+    split = np.argsort(kind, kind='stable')
+    cuts = np.searchsorted(kind[split], np.arange(2*last+3))
+    keep, row, col = keep[split], local[row[split]], local[col[split]]
+
+    def factor(blocks):
+        values = blocks.reshape(-1)[keep]
+        def dense(k, a, b):
+            part = slice(cuts[k], cuts[k+1])
+            return np.bincount(row[part]*b + col[part], weights=values[part], minlength=a*b).reshape(a, b)
+        inverse, coupling = [], []
+        try:
+            for k, size in enumerate(sizes):
+                diagonal = dense(2*k, size, size)
+                if k:
+                    coupling.append(dense(2*k+1, size, sizes[k-1]) @ inverse[-1].T)
+                    diagonal -= coupling[-1] @ coupling[-1].T
+                inverse.append(inverse_factor(diagonal))
+        except np.linalg.LinAlgError:
+            return None
+        def solve(rhs):
+            parts = [rhs[order[begin[k]:begin[k+1]]] for k in range(last+1)]
+            for k in range(last+1):
+                parts[k] = inverse[k] @ (parts[k] - coupling[k-1] @ parts[k-1] if k else parts[k])
+            for k in range(last, -1, -1):
+                parts[k] = inverse[k].T @ (parts[k] - coupling[k].T @ parts[k+1] if k < last else parts[k])
+            result = np.zeros(count); result[order] = np.concatenate(parts)
+            return result
+        return solve
+    return factor
+
+
+def _conjugate_gradients(elements, blocks, free):
+    """Matrix-free fallback of block_solver for shells whose blocks would not fit in memory."""
+    def gather(values):
+        return np.bincount(elements.ravel(), weights=values.ravel(), minlength=len(free))*free
+    scale = free/np.maximum(gather(np.diagonal(blocks, axis1=1, axis2=2)), 1e-30)
+    def solve(rhs):
+        result = np.zeros(len(free)); residual = rhs*free
+        direction = scale*residual; rz = residual @ direction; limit = rz*1e-20
+        for _ in range(300):
+            if rz <= limit:
+                break
+            product = gather(np.einsum('tij,tj->ti', blocks, direction[elements]))
+            denom = direction @ product
+            if denom <= 0.:
+                break
+            result += rz/denom*direction; residual -= rz/denom*product
+            z = scale*residual; next_rz = residual @ z
+            direction = z + next_rz/rz*direction; rz = next_rz
+        return result
+    return solve
 
 
 def metric_lengths(mesh,shell):
@@ -104,7 +237,7 @@ def metric_lengths(mesh,shell):
     return lengths
 
 
-def needs_native_bridge(view,job,positions,strict=False):
+def needs_native_bridge(view,job,positions):
     """Only skip Maya's extra relaxation for demonstrably near-isometric disks."""
     _,shell,groups,pins,_,_=job[:6]
     if set(pins)==shell:return False
@@ -142,14 +275,28 @@ def needs_native_bridge(view,job,positions,strict=False):
     weight=length*height;weight/=weight.sum()
     ratio=singular[:,0]/np.maximum(singular[:,1],1e-30)
     energy=2*np.sqrt(np.dot(weight,np.sum(singular**2,axis=1))*np.dot(weight,np.sum(1/np.maximum(singular**2,1e-30),axis=1)))
-    mean_limit,worst_limit,energy_limit=(1.00005,1.0005,4.0000001) if strict else (1.01,1.05,4.005)
-    return not (np.isfinite(energy) and np.dot(weight,ratio)<=mean_limit and float(ratio.max())<=worst_limit and energy<=energy_limit)
+    return not (np.isfinite(energy) and np.dot(weight,ratio)<=1.01 and float(ratio.max())<=1.05 and energy<=4.005)
+
+
+def native_can_help(view,job,positions):
+    """untangleUV costs O(n^3), yet adds nothing to collapsed or unfolded islands."""
+    shell=job[1]
+    points=np.array([positions[i] for i in shell])
+    if not np.ptp(points,axis=0).any():return False
+    # Large folded islands reach the same result in the final solve; at 1000 UVs untangleUV takes 10 s.
+    if len(shell)>512:return False
+    corners=np.array([[positions[i] for i in (face[0],face[j],face[j+1])]
+                      for face in view.faces for j in range(1,len(face)-1)]).reshape(-1,3,2)
+    a,b=corners[:,1]-corners[:,0],corners[:,2]-corners[:,0]
+    area=a[:,0]*b[:,1]-a[:,1]*b[:,0]
+    return not (np.all(area>0) or np.all(area<0))
 
 
 def simple_boundary(pairs,positions):
     """Reject crossing/touching non-adjacent border edges before skipping native."""
-    if len(pairs)>1024:return False  # Keep the quality gate's cost bounded.
-    ids=np.array(pairs,dtype=int);points=np.array([[positions[a],positions[b]] for a,b in pairs])
+    if len(pairs)>4096:return False  # Keep the quality gate's cost bounded.
+    ids=np.array(pairs,dtype=int)
+    points=positions[ids] if isinstance(positions,np.ndarray) else np.array([[positions[a],positions[b]] for a,b in pairs])
     span=max(float(np.ptp(points.reshape(-1,2),axis=0).max()),1e-12)
     points=(points-points[0,0])/span;lo=points.min(axis=1);hi=points.max(axis=1)
     # Reject disjoint boxes before allocating pairs of edge indices.
@@ -251,34 +398,53 @@ def _border_edges(faces):
 
 def safe_boundary_step(positions, reference, faces):
     """Limit motion that introduces a crossing on a small, simple UV shell."""
-    if not faces or any(len(face) not in (3, 4) for face in faces):
-        return positions
-    border = _border_edges(faces)
-    if not 4 <= len(border) <= (384 if len(positions)<=384 else 64) or not simple_boundary(border, reference):
-        return positions
+    # All interpolation steps are tested as one array: this guard runs twice per island.
+    if not faces or any(len(face) not in (3,4) for face in faces):return positions
+    border=_border_edges(faces)
+    if not 4<=len(border)<=(384 if len(positions)<=384 else 64):return positions
+    ids=sorted(positions);index={i:n for n,i in enumerate(ids)}
+    base=np.array([reference[i] for i in ids],dtype=float);last=np.array([positions[i] for i in ids],dtype=float)
+    P=np.stack([base]+[base+f*(last-base) for f in (.25,.5,.75)]+[last])
+    fan=[];extra=[]
+    for face in faces:
+        q=[index[i] for i in face]
+        fan.extend((q[0],q[j],q[j+1]) for j in range(1,len(q)-1))
+        if len(q)==4:extra.extend(((q[0],q[1],q[3]),(q[1],q[2],q[3])))
+    tri=np.array(fan+extra)
+    a=P[:,tri[:,1]]-P[:,tri[:,0]];b=P[:,tri[:,2]]-P[:,tri[:,0]]
+    area=a[...,0]*b[...,1]-a[...,1]*b[...,0]
     # Existing folds may need to move through an invalid state to unfold.
-    triangles = np.asarray([[reference[i] for i in (face[0], face[j], face[j + 1])]
-                            for face in faces for j in range(1, len(face) - 1)])
-    a, b = triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
-    signed = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
-    if not (np.all(signed > 0) or np.all(signed < 0)):
-        return positions
+    before=area[0];signed=before[:len(fan)]
+    if not (np.all(signed>0) or np.all(signed<0)):return positions
+    e=np.array([(index[i],index[j]) for i,j in border])
+    Q=P[:,e];flat=Q.reshape(5,-1,2)
+    span=np.maximum((flat.max(axis=1)-flat.min(axis=1)).max(axis=1),1e-12)
+    Q=(Q-Q[:,:1,:1])/span[:,None,None,None];lo=Q.min(axis=2);hi=Q.max(axis=2)
+    # One pair list for all steps: boxes that meet in at least one of them.
+    near=np.ones((5,len(e),len(e)),bool)
+    for d in (0,1):
+        m=hi[:,:,None,d]>=lo[:,None,:,d]-1e-10
+        near&=m&m.transpose(0,2,1)
+    first,second=np.nonzero(np.triu(near.any(axis=0),1))
+    k=(e[second]!=e[first,0,None]).all(axis=1)&(e[second]!=e[first,1,None]).all(axis=1)
+    first,second=first[k],second[k]
+    A,B,C,D=Q[:,first,0],Q[:,first,1],Q[:,second,0],Q[:,second,1]
+    cross=lambda u,v:u[...,0]*v[...,1]-u[...,1]*v[...,0]
+    ab,cd=B-A,D-C
+    hit=(cross(ab,C-A)*cross(ab,D-A)<=1e-20)&(cross(cd,A-C)*cross(cd,B-C)<=1e-20)&near[:,first,second]
+    simple=~hit.any(axis=1)
+    if not simple[0]:return positions
+    size=max(float(np.ptp(base,axis=0).max()),1e-12)
+    sign=1. if float(np.sum(before))>=0 else -1.
+    floor=np.minimum(before*sign,size*size*1e-12)
+    good=simple&(area*sign>=floor-size*size*1e-14).all(axis=1)
+    n=1
+    while n<5 and good[n]:n+=1
+    if n==5:return positions
+    return reference if n==1 else {i:tuple(P[n-1][index[i]]) for i in ids}
 
-    accepted = reference
-    for step in range(1, 5):
-        factor = step / 4.
-        sample = positions if step == 4 else {
-            i: tuple(a + factor * (b - a) for a, b in zip(reference[i], point))
-            for i, point in positions.items()
-        }
-        if (preserve_orientation(sample, reference, faces) is not sample or
-                not simple_boundary(border, sample)):
-            break
-        accepted = sample
-    return accepted
-
-def _sparse_surface(tri, inverse, weights, count, passes=96):
-    """Jacobi-preconditioned CG on the free chart, with no dense UV matrix."""
+def _sparse_surface(tri, inverse, weights, count):
+    """Jacobi-preconditioned CG on the chart, with no dense UV matrix."""
     gradient = np.concatenate((-inverse.sum(axis=1, keepdims=True), inverse), axis=1)
     weighted = gradient * weights[:, None, None]
     blocks = weighted @ gradient.transpose(0, 2, 1)
@@ -295,7 +461,7 @@ def _sparse_surface(tri, inverse, weights, count, passes=96):
             direction = inv_diag * residual
             rz = residual @ direction
             threshold = max(rz * 1e-12, 1e-24)
-            for _ in range(passes):
+            for _ in range(96):
                 if rz <= threshold:
                     break
                 values = np.einsum('tij,tj->ti', blocks, direction[tri])
@@ -314,25 +480,51 @@ def _sparse_surface(tri, inverse, weights, count, passes=96):
     return solve
 
 
-def _refine_free(surface, shell, positions, steps):
-    """Refine a valid free chart directly on Maya's world-space triangulation."""
+def _shared_axes(ids, groups, pins):
+    """Per axis: one label for the UVs of each guide, and which labels may move."""
+    index = {uv: n for n, uv in enumerate(ids)}
+    fixed = [index[i] for i in pins]
+    result = []
+    for dim in (0, 1):
+        labels = np.arange(len(ids))
+        for group in groups:
+            if dim == (1 if group['axis'] == 'H' else 0):
+                members = labels[[index[i] for i in group['ids']]]
+                labels[np.isin(labels, members)] = members.min()
+        free = np.ones(len(ids), dtype=bool)
+        free[labels[fixed]] = False
+        result.append((labels, free))
+    return result
+
+
+def _refine_chart(surface, shell, positions, steps, groups=(), pins=(), overlap=False, part=None, density=None):
+    """Newton refinement of a valid chart directly on Maya's world-space triangulation.
+
+    Guides in positions must already be straight; they and the pins stay exact.
+    The border must not cross itself unless overlap is set. part limits the fit to some
+    triangles, at a signed UV area per 3D area (density), with every other UV pinned.
+    """
     ids = sorted(shell)
     rows = surface.by_shell[surface.mesh.shell_ids[ids[0]]]
-    if not rows or not surface.valid[rows].all():
+    border = np.array(_border_edges(np.searchsorted(ids, surface.triangles[rows]).tolist()))
+    if part is not None:
+        rows = part
+    if not len(rows) or not surface.valid[rows].all():
         return None
-    triangles = surface.triangles[rows]
-    border = _border_edges(triangles.tolist())
-    if not border or not simple_boundary(border, positions):
+    tri = np.searchsorted(ids, surface.triangles[rows])
+    uv = np.array([positions[i] for i in ids], dtype=float)
+    if not len(border) or not (overlap or simple_boundary(border, uv)):
         return None
-    tri = np.searchsorted(ids, triangles)
-    uv = np.array([positions[i] for i in ids])
     area = surface.area[rows]
     weights = area / area.sum()
 
     def edges(p):
         return (p[tri[:, 1:]] - p[tri[:, :1]]).transpose(0, 2, 1)
 
-    total = np.linalg.det(edges(uv)).sum()
+    def determinant(m):
+        return m[:, 0, 0]*m[:, 1, 1] - m[:, 0, 1]*m[:, 1, 0]
+
+    total = determinant(edges(uv)).sum() if density is None else density*2*area.sum()
     if not np.isfinite(total) or abs(total) < 1e-30:
         return None
     inv = np.zeros((len(rows), 2, 2))
@@ -343,53 +535,98 @@ def _refine_free(surface, shell, positions, steps):
 
     def evaluate(p):
         jac = edges(p) @ inv
-        det = np.linalg.det(jac)
+        det = determinant(jac)
         if not np.all(det > 1e-8):
-            return np.inf, None
+            return np.inf, None, None
         norm = np.sum(jac * jac, axis=(1, 2))
-        # The quadratic penalty protects narrow triangles from large local shear.
+        # The shear terms protect narrow triangles; heavier ones cost more stretch than Maya's Unfold.
         shear = norm / det - 2.
-        energy = norm * (1. + det**-2) + 2.*shear + 16.*shear**2
-        return weights @ energy, jac
+        return weights @ (norm * (1. + det**-2) + shear + shear**2), jac, det
 
-    value, jac = evaluate(uv)
+    value, jac, det = evaluate(uv)
     if not np.isfinite(value):
         return None
     if value <= 4.000001:
         return positions
-    solve = _sparse_surface(tri, inv, weights, len(ids), passes=48)
-    center = uv.mean(axis=0)
-    for iteration in range(steps):
-        det = np.linalg.det(jac)[:, None, None]
-        norm = np.sum(jac * jac, axis=(1, 2))[:, None, None]
-        trans = np.linalg.inv(jac).transpose(0, 2, 1)
-        grad = jac * (1. + det**-2) - trans * norm / det**2
-        grad += (2. + 32.*(norm/det - 2.)) * (jac - .5*norm*trans) / det
-        delta = solve(-grad.transpose(0, 2, 1))
-        for k in range(12):
-            candidate = uv + delta * (2.**-k / 12.)
-            signed = np.linalg.det(edges(candidate)).sum()
-            if signed * total <= 0.:
-                continue
-            candidate = (candidate - candidate.mean(axis=0)) * np.sqrt(total/signed) + center
-            candidate = candidate.astype(np.float32).astype(float)
-            energy, next_jac = evaluate(candidate)
-            if energy < value - 1e-8 and simple_boundary(border, dict(zip(ids, candidate))):
-                uv, jac, value = candidate, next_jac, energy
-                break
-        else:
-            if iteration == 0 and value > 5.:
-                return None
+    axes = _shared_axes(ids, groups, pins)
+    count = len(ids)
+    dofs = np.concatenate([2*labels[tri]+d for d, (labels, _) in enumerate(axes)], axis=1)
+    free = np.zeros(2*count, dtype=bool)
+    for d, (labels, moves) in enumerate(axes):
+        free[2*labels+d] = moves[labels]
+        if not len(pins):
+            free[2*labels[0]+d] = False  # Only translation is free: hold one UV, recentre later.
+    factor = block_solver(dofs, free)
+    corners = np.concatenate((-inv.sum(axis=1, keepdims=True), inv), axis=1).transpose(0, 2, 1)
+    chain = np.zeros((len(tri), 4, 6))
+    chain[:, :2, :3] = chain[:, 2:, 3:] = corners
+    turn = np.fliplr(np.diag((1., -1., -1., 1.)))
+    center, start = uv.mean(axis=0), uv
+    for _ in range(steps):
+        # Second derivatives in norm and det; negative curvature is clamped per triangle.
+        j = jac.reshape(-1, 4); c = j @ turn
+        n = np.sum(j*j, axis=1); g = 1. + 2.*(n/det - 2.)
+        by_norm = 1. + det**-2 + g/det
+        by_det = -2.*n/det**3 - g*n/det**2
+        both = -2./det**3 - 2.*n/det**3 - g/det**2
+        twice = 6.*n/det**4 + 2.*(n/det**2)**2 + 2.*g*n/det**3
+        grad = 2.*by_norm[:, None]*j + by_det[:, None]*c
+        jj, cc = j[:, :, None]*j[:, None, :], c[:, :, None]*c[:, None, :]
+        jc = j[:, :, None]*c[:, None, :]
+        bend = lambda value: value[:, None, None]
+        hessian = (bend(2.*by_norm)*np.eye(4) + bend(by_det)*turn + bend(8./det**2)*jj
+                   + bend(2.*both)*(jc + jc.transpose(0, 2, 1)) + bend(twice)*cc)
+        curvature, vectors = np.linalg.eigh(hessian)
+        root = (vectors*np.sqrt(np.maximum(curvature, 1e-8)*weights[:, None])[:, None]).transpose(0, 2, 1) @ chain
+        solve = factor(root.transpose(0, 2, 1) @ root)
+        if solve is None:
             break
+        rhs = -np.bincount(dofs.ravel(), weights=((grad[:, None] @ chain)[:, 0]*weights[:, None]).ravel(),
+                           minlength=2*count)*free
+        step = solve(rhs)
+        slope = -(rhs @ step)
+        if not np.isfinite(slope) or slope >= 0.:
+            break
+        delta = np.stack([step[2*labels+d] for d, (labels, _) in enumerate(axes)], axis=1)
+        # Stay short of the first inversion: smallest positive root of every signed area.
+        old, new = edges(uv)*np.sign(total), edges(delta)
+        a, b0 = determinant(new)*np.sign(total), determinant(old)
+        b = determinant(np.stack((old[:, 0], new[:, 1]), axis=1)) + determinant(np.stack((new[:, 0], old[:, 1]), axis=1))
+        with np.errstate(all='ignore'):
+            q = -.5*(b + np.where(b >= 0., 1., -1.)*np.sqrt(b*b - 4.*a*b0))
+            roots = np.concatenate((q/a, b0/q))
+        roots = roots[np.isfinite(roots) & (roots > 0.)]
+        size = min(1., .9*float(roots.min())) if len(roots) else 1.
+        for _ in range(24):
+            # Certify the coordinates that Maya will actually store.
+            candidate = (uv + size*delta).astype(np.float32).astype(float)
+            energy, next_jac, next_det = evaluate(candidate)
+            if energy <= value + 1e-4*size*slope and (overlap or simple_boundary(border, candidate)):
+                break
+            size *= .5
+        else:
+            break
+        gain = value - energy
+        uv, jac, det, value = candidate, next_jac, next_det, energy
+        if gain <= 1e-7*value:
+            break
+    if uv is start:
+        return positions if value <= 5. or part is not None else None
+    if not len(pins):
+        # Newton settles on the 3D scale; keep the shell's own UV area and centre.
+        scaled = (uv - uv.mean(axis=0))*np.sqrt(total/determinant(edges(uv)).sum()) + center
+        scaled = scaled.astype(np.float32).astype(float)
+        if np.isfinite(evaluate(scaled)[0]) and (overlap or simple_boundary(border, scaled)):
+            uv = scaled
     return dict(zip(ids, map(tuple, uv)))
 
 
 def optimize_surface(view, positions, pins, reference=None):
     """Local/global similarity-rotation refinement on UV charts."""
     ids = sorted(positions)
-    if len(ids) < 4 or (pins and len(ids)>96) or any(len(face) not in (3, 4) for face in view.faces):
+    if len(ids) < 4 or (pins and len(ids)>1536) or any(len(face) not in (3, 4) for face in view.faces):
         return positions
-    sparse = len(ids) > 384
+    sparse = len(ids) > 384 and not pins
     if sparse:
         border = _border_edges(view.faces)
         if not border or not simple_boundary(border, positions):
@@ -568,101 +805,38 @@ def _ring_seed(faces, lengths):
     return dict(zip(loop+other, np.vstack((unit*inner,unit))*.5))
 
 
-def recover_folded_shells(mesh, jobs):
-    """Rebuild free UV disks and collapsed quad rings."""
-    free = {mesh.shell_ids[min(job[1])]: job for job in jobs if not job[2] and not job[3]}
-    if not free:
-        return {}
-    limits = {owner: max(float(np.ptp(list(job[5].values()), axis=0).max()), 1e-12)**2 * 1e-12
-              for owner, job in free.items()}
-    winding = {}
-    folded = set()
-    for face in mesh.faces:
-        owner = mesh.shell_ids[face[0]]
-        if owner not in free or owner in folded:
-            continue
-        u, v = mesh.points[face[0]]
-        for b, c in zip(face[1:-1], face[2:]):
-            x, y = mesh.points[b]
-            s, t = mesh.points[c]
-            area = (x-u)*(t-v) - (y-v)*(s-u)
-            sign = 1 if area > 0 else -1
-            if abs(area) <= limits[owner] or winding.setdefault(owner, sign) != sign:
-                folded.add(owner)
-                break
-    if not folded:
-        return {}
+def fit_free_shells(mesh, jobs, iterations, unfold):
+    """Refine whole shells without guides or pins; Unfold may also restart them.
 
-    from uv_straight_unwrap import Surface
-    surface = Surface(mesh, shell_ids=folded)
-    rings = defaultdict(list)
-    if folded - surface.disks:
-        for face in mesh.faces:
-            owner = mesh.shell_ids[face[0]]
-            if owner in folded and owner not in surface.disks:
-                rings[owner].append(face)
-    recovered = {}
-    for owner in sorted(folded):
-        shell, original = free[owner][1], free[owner][5]
-        invalid = surface.quality(shell, original)[0]
-        if not invalid:
-            continue
-        if owner in surface.disks:
-            seed = surface.seed(shell)
-        elif len(shell)<=384 and invalid==len(surface.by_shell[owner]):
-            seed = _ring_seed(rings[owner], surface.metric_edges[owner])
-        else:
-            continue
-        if seed is None or seed.keys()!=shell or surface.quality(shell, seed)[0]:
-            continue
-        ids = sorted(shell)
-        old = np.asarray([original[i] for i in ids])
-        uv = np.asarray([seed[i] for i in ids])
-        triangles = surface.triangles[surface.by_shell[owner]]
-        local = {i: n for n, i in enumerate(ids)}
-        tri = np.array([[local[int(i)] for i in corners] for corners in triangles])
-        def areas(points):
-            a = points[tri[:, 1]] - points[tri[:, 0]]
-            b = points[tri[:, 2]] - points[tri[:, 0]]
-            return a[:, 0]*b[:, 1] - a[:, 1]*b[:, 0]
-        before, seeded = areas(old), areas(uv)
-        signs = before[np.abs(before) > limits[owner]]
-        mirrored = np.count_nonzero(signs < 0) > np.count_nonzero(signs > 0)
-        if mirrored != (seeded.sum() < 0):
-            uv[:, 1] *= -1
-        center = old.mean(axis=0)
-        uv -= uv.mean(axis=0)
-        left, _, right = np.linalg.svd(uv.T @ (old-center))
-        left[:, -1] *= np.linalg.det(left @ right)
-        old_area = np.abs(before).sum()
-        scale = np.sqrt(old_area / np.abs(seeded).sum()) if old_area > limits[owner] else 0.
-        if scale <= 0.:
-            # A completely flattened line has a useful span but no UV area.
-            span = float(np.ptp(old, axis=0).max())
-            scale = span if span > 1e-12 else 1.
-        aligned = dict(zip(ids, map(tuple, (uv @ (left @ right))*scale + center)))
+    Relax only restarts folded shells and leaves small valid ones to the length solver.
+    """
+    from uv_straight_unwrap import Surface, fit_shells
+    jobs = [job for job in jobs if not job[2] and not job[3]]
+    if not jobs:
+        return {}
+    surface = Surface(mesh, shell_ids={mesh.shell_ids[min(job[1])] for job in jobs})
+    if not unfold:
+        jobs = [job for job in jobs if len(job[1]) > 96 or surface.quality(job[1], job[5])[0]]
+    return fit_shells(mesh, surface, [job[1] for job in jobs], mesh.points,
+                      30 if unfold else min(max(1, int(iterations)), 12), reseed=unfold, keep_place=True)
 
-        edges = defaultdict(int)
-        for a, b, c in triangles:
-            for edge in ((a,b), (b,c), (c,a)):
-                edges[tuple(sorted(edge))] += 1
-        border = [edge for edge, count in edges.items() if count == 1]
-        if not border or not simple_boundary(border, aligned):
-            continue
-        refined = surface.refine(shell, aligned)
-        candidates = [aligned]
-        if refined is not None:
-            points = np.asarray([refined[i] for i in ids])
-            target_area = np.abs(seeded).sum() * scale**2
-            factor = np.sqrt(target_area / np.abs(areas(points)).sum())
-            candidates.insert(0, dict(zip(ids, map(tuple, (points-points.mean(axis=0))*factor + center))))
-        # Certify the coordinates that Maya will actually store.
-        for candidate in candidates:
-            stored = {i: tuple(map(float, np.asarray(p, dtype=np.float32))) for i, p in candidate.items()}
-            if not surface.quality(shell, stored)[0] and simple_boundary(border, stored):
-                recovered[ids[0]] = stored
-                break
-    return recovered
+
+def fit_selections(mesh, jobs):
+    """Fit the selected part of each shell between its other UVs, which stay in place."""
+    import uv_straight as uv
+    from uv_straight_unwrap import Surface, fit_selection
+    if not jobs:
+        return {}
+    surface = Surface(mesh, shell_ids={mesh.shell_ids[min(job[1])] for job in jobs})
+    fitted = {}
+    for job, view in shell_views(mesh, jobs):
+        _, shell, groups, pins, _, start = job[:6]
+        if groups:
+            start = uv._guided_start(view, shell, groups, uv._constraint_positions(view, groups, pins), pins)
+        result = fit_selection(mesh, surface, shell, {i: start[i] for i in shell}, set(pins), groups)
+        if result is not None:
+            fitted[min(shell)] = result
+    return fitted
 
 
 def write_batch(plans):
@@ -698,6 +872,7 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
                     stack_groups=stacks.groups,stacked_shells=len(stacks.followers),
                     stack_constraint_conflicts=stacks.conflicts)
     tasks=stacks.jobs
+    settled=set()  # Near-isometric after the first pass: only the final polish is left.
     geometry={};metrics={};bridge_errors={};bridge_views={}
     def configure(view,job,reference):
         view.adaptive_solver=True;view.solve_stats={}
@@ -746,6 +921,13 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
         eligible=[(job,view) for _,job,view in views if axis is None and not job[2] and 3<=len(job[1])<=256]
         use_gpu=mode!='cpu' and (mode=='gpu' or (len(eligible)>=8 and sum(len(job[1]) for job,_ in eligible)>=256))
         completed=set()
+        if final:
+            for job,view in eligible:
+                if (view.name,min(job[1])) not in settled:continue
+                key=configure(view,job,job[5]);view.solve_stats['backend']='settled'
+                positions[view.name].update(remember(view,job,key,{i:view.points[i] for i in job[1]},True))
+                completed.add(key);last_run['settled_shells']=last_run.get('settled_shells',0)+1
+            eligible=[(job,view) for job,view in eligible if (view.name,min(job[1])) not in completed]
         if use_gpu and eligible:
             # Build a complete numerical snapshot before touching device memory.
             from uv_straight_pack_gpu import GPUUnavailable
@@ -753,8 +935,9 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
             for job,view in eligible:
                 reference=job[5] if final else None;key=configure(view,job,reference)
                 state=uv._relaxed_positions(view,job[1],job[2],job[3],count,anchor_weight,reference,prepare_only=True)
-                if relax_bridge and not final:state['polish']=2
                 prepared.append((job,view,key,state))
+            # A dispatch lasts as long as its slowest island: batch similar sizes.
+            prepared.sort(key=lambda entry:len(entry[0][1]))
             try:
                 from uv_straight_solver_gpu import backend
                 device=backend();start=time.perf_counter()
@@ -764,15 +947,8 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
                 last_run['gpu_fallback']=str(error)
             else:
                 for (job,view,key,state),(result,stats) in zip(prepared,results):
-                    baseline=stats.pop('_baseline',None)
                     view.solve_stats.update(stats)
                     result=uv._finish_relaxed_positions(view,job[1],job[2],job[3],result,state['scale'],state['reference'],True,view.solve_stats)
-                    if baseline is not None:
-                        try:accept=view.solve_stats.get('edge_rms',float('inf'))<=1e-5 and not needs_native_bridge(view,job,result,strict=True)
-                        except (ValueError,RuntimeError,np.linalg.LinAlgError):accept=False
-                        view.solve_stats['gpu_polish_accepted']=accept
-                        if not accept:
-                            result=uv._finish_relaxed_positions(view,job[1],job[2],job[3],baseline,state['scale'],state['reference'],True,view.solve_stats)
                     positions[view.name].update(remember(view,job,key,result,final));completed.add(key);last_run['gpu_shells']+=1
         for mesh,job,view in views:
             if (view.name,min(job[1])) not in completed:
@@ -785,25 +961,28 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
     recovered = defaultdict(dict)
     if axis is None:
         for name, jobs in grouped.items():
-            repairs = recover_folded_shells(initial_meshes[name], jobs)
-            if repairs:
-                grouped[name] = [job for job in jobs if min(job[1]) not in repairs]
-                for result in repairs.values():
-                    recovered[name].update(result)
-                    last_run['stages'].append(dict(backend='CPU', uvs=len(result), recovered_fold=True))
-            free = [job for job in grouped[name] if not job[2] and not job[3] and len(job[1]) > 96]
-            if free:
+            fitted = fit_free_shells(initial_meshes[name], jobs, iterations, relax_bridge)
+            fitted.update(fit_selections(initial_meshes[name], [job for job in jobs if len(job) > 6]))
+            for result in fitted.values():
+                recovered[name].update(result)
+                last_run['stages'].append(dict(backend='CPU', uvs=len(result), free_surface=True))
+            grouped[name] = [job for job in jobs if min(job[1]) not in fitted]
+            # Length fitting tears narrow triangles beside a guide apart, so refine valid charts instead.
+            guided = [job for job in grouped[name] if job[2] and len(job[1]) > 96]
+            if guided:
                 from uv_straight_unwrap import Surface
                 mesh = initial_meshes[name]
-                surface = Surface(mesh, shell_ids={mesh.shell_ids[min(job[1])] for job in free})
+                surface = Surface(mesh, shell_ids={mesh.shell_ids[min(job[1])] for job in guided})
                 done = set()
-                for job in free:
-                    shell = job[1]
-                    result = _refine_free(surface, shell, job[5], min(max(1, int(iterations)), 16 if relax_bridge else 12))
+                for job, view in shell_views(mesh, guided):
+                    _, shell, groups, pins = job[:4]
+                    aligned = uv._constraint_positions(view, groups, pins)
+                    start = uv._guided_start(view, shell, groups, aligned, pins)
+                    result = _refine_chart(surface, shell, {i: start[i] for i in shell}, GUIDED_STEPS, groups, pins)
                     if result is not None:
                         recovered[name].update(result)
                         done.add(min(shell))
-                        last_run['stages'].append(dict(backend='CPU', uvs=len(shell), free_surface=True))
+                        last_run['stages'].append(dict(backend='CPU', uvs=len(shell), guided_surface=True))
                 grouped[name] = [job for job in grouped[name] if min(job[1]) not in done]
     if recovered and not any(grouped.values()):
         write_batch(stacks.expand([(initial_meshes[name], recovered[name]) for name in grouped]))
@@ -823,6 +1002,8 @@ def solve_tasks(tasks,iterations,anchor_weight,relax_bridge,snapshots=None,axis=
                     if job[2] or set(job[3])==job[1]:needed=False
                     elif not job[2] and bridge_errors.get((mesh.name,min(job[1])),float('inf'))<=.015:
                         needed=needs_native_bridge(bridge_views[(mesh.name,min(job[1]))],job,positions)
+                    if not needed and not job[2]:settled.add((mesh.name,min(job[1])))
+                    if needed:needed=native_can_help(bridge_views[(mesh.name,min(job[1]))],job,positions)
                 except (ValueError,RuntimeError,np.linalg.LinAlgError):needed=True
                 if not needed:
                     last_run['native_skipped']+=1;continue

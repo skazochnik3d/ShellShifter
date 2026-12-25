@@ -420,7 +420,7 @@ def seed(boxes,triangles,areas,gap,margin,rotate,static_triangles,monitor,grid,b
         maximum=min(8,PROXY_BYTES//max(1,len(boxes)*BANDS*16*(4 if rotate else 1)))
         if not maximum:return False
         low=monitor.best['scale'] if monitor.best else 0.
-        high=scale_limit(boxes,monitor.target_size,margin,rotate,areas)
+        high=scale_limit(boxes,monitor.target_size,margin,rotate,areas,monitor.max_scale)
         for refinement in range(2):
             # The first exact check runs to completion; only the global limit or Stop interrupt it.
             monitor.stage_deadline=limit if refinement or monitor.best else previous

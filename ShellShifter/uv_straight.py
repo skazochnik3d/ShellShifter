@@ -15,10 +15,11 @@ import maya.api.OpenMaya as om
 
 WINDOW = 'uvStraightQtWindowWorkspaceControl'
 PRODUCT_NAME = 'ShellShifter'
-VERSION = '1.4.268'
+VERSION = '1.4.269'
 MARK_ATTR = 'uvStraightConstraints'
 _preview = None
 _window = None
+_wheel_selection = None
 
 
 @contextmanager
@@ -39,17 +40,18 @@ def _undo(label):
         cmds.undoInfo(closeChunk=True)
 
 
-def select_uv_shell_components(components):
+def select_uv_shell_components(components, highlighted=None):
     """Select complete shell UV sets using Maya's shell selection mask."""
-    if not components:
+    owners = highlighted or list(dict.fromkeys(item.split('.map[', 1)[0] for item in components))
+    if owners:
+        cmds.selectMode(component=True)
+        cmds.selectType(allComponents=False)
+        cmds.selectType(meshUVShell=True)
+        cmds.hilite(owners, replace=True)
+    if components:
+        cmds.select(components, replace=True)
+    else:
         cmds.select(clear=True)
-        return
-    owners = list(dict.fromkeys(item.split('.map[', 1)[0] for item in components))
-    cmds.selectMode(component=True)
-    cmds.selectType(allComponents=False)
-    cmds.selectType(meshUVShell=True)
-    cmds.hilite(owners, replace=True)
-    cmds.select(components, replace=True)
 
 
 def _selection(build_edges=True, progress=None):
@@ -80,21 +82,27 @@ def _selection(build_edges=True, progress=None):
                 meshes[key] = Mesh(path,build_edges=build_edges)
             owners[owner] = meshes[key]
         uv_id = int(index[:-1])
+        if uv_id not in owners[owner].points:
+            continue  # Maya lists map[0] even for a mesh whose current UV set is empty.
         owners[owner].selected.add(uv_id)
         if uv in explicit_uvs:
             owners[owner].explicit_selected.add(uv_id)
-    return selected, list(meshes.values())
+    meshes = [mesh for mesh in meshes.values() if mesh.selected]
+    if not meshes:
+        raise ValueError('The selection has no UVs in the current UV set.')
+    return selected, meshes
 
 
 class Mesh:
-    def __init__(self, path, build_edges=True):
+    def __init__(self, path, build_edges=True, uv_set=None):
         self.path = path
         self.name = path.fullPathName()
         self.fn = om.MFnMesh(path)
-        self.uv_set = self.fn.currentUVSetName()
+        self.uv_set = uv_set or self.fn.currentUVSetName()
         u, v = self.fn.getUVs(self.uv_set)
         self.points = dict(enumerate(zip(u, v)))
-        _, self.shell_ids = self.fn.getUvShellsIds(self.uv_set)
+        from uv_straight_groups import uv_shells
+        _, self.shell_ids = uv_shells(self.fn, self.uv_set)
         self.selected = set()
         self.explicit_selected = set()
         self.faces = []
@@ -163,22 +171,9 @@ class Mesh:
         return {i for i, weight in zip(sorted(ids), weights) if weight > 0.0}
 
     def write(self, positions):
-        if not positions:
-            return
-        components = self.components(positions)
-        weights = cmds.polyPinUV(components, query=True, value=True) or []
-        pinned = [(component, weight) for component, weight in zip(components, weights) if weight > 0]
-        # polyEditUV in Maya 2025 honors pins. Temporarily release only the
-        # explicitly edited UVs, then restore their original pin weights.
-        if pinned:
-            cmds.polyPinUV([p[0] for p in pinned], operation=1, uvSetName=self.uv_set)
-        try:
-            for i, (u, v) in positions.items():
-                cmds.polyEditUV(self.component(i), relative=False,
-                                uValue=u, vValue=v, uvSetName=self.uv_set)
-        finally:
-            for component, weight in pinned:
-                cmds.polyPinUV(component, operation=0, value=weight, uvSetName=self.uv_set)
+        """Write every changed UV in one command. Call once per mesh, not per shell."""
+        from uv_straight_solver import write_batch
+        write_batch([(self, positions)])
 
 
 def _axis(axis):
@@ -326,10 +321,25 @@ def _auto_groups(mesh, pairs, max_deviation=15.0):
     return groups
 
 
+def _faces_near(mesh, ids):
+    """Faces of the shell holding `ids`; every face when they span several shells."""
+    owners = {mesh.shell_ids[i] for i in ids}
+    if len(owners) != 1:
+        return mesh.faces
+    cached = getattr(mesh, '_shell_faces', None)
+    if cached is None or cached[0] is not mesh.faces:  # Solver views swap the face list.
+        by_shell = defaultdict(list)
+        for face in mesh.faces:
+            if face:
+                by_shell[mesh.shell_ids[face[0]]].append(face)
+        cached = mesh._shell_faces = (mesh.faces, by_shell)
+    return cached[1].get(owners.pop(), [])
+
+
 def _border_pairs(mesh, shells):
     ids = set().union(*shells) if shells else set()
     counts = defaultdict(int)
-    for face in mesh.faces:
+    for face in _faces_near(mesh, ids):
         if face and face[0] in ids:
             for a, b in zip(face, face[1:] + face[:1]):
                 counts[tuple(sorted((a, b)))] += 1
@@ -392,8 +402,11 @@ def auto_mark(max_deviation=15.0, whole_shells=False, whole_shell_solve=False):
     """Assign H/V from UV contour direction without moving any UV."""
     if not 0.0 <= max_deviation <= 45.0:
         raise ValueError('Auto H/V angle must be between 0 and 45 degrees.')
+    global _wheel_selection
     from uv_straight_pin_cache import pin_selection
     selection, meshes = pin_selection()
+    if whole_shell_solve:
+        _wheel_selection = set(selection)
     from uv_straight_pick import auto_mark_axes
     axes=auto_mark_axes(meshes)
     if not axes:return 0
@@ -515,15 +528,20 @@ def _follow_corners(mesh, data):
     return result
 
 
-def _save_marks(mesh, groups):
-    data = _mark_data(mesh)
+def _mark_entry(mesh, groups):
+    """Saved guides of one UV set. The corners let them follow a later Cut or Sew."""
     ids = {i for g in groups for i in g['ids']}
     corners = defaultdict(list)
     for key, uv_id in _corner_uvs(mesh)[0].items():
         if uv_id in ids:
             corners[str(uv_id)].append(list(key))
-    data[mesh.uv_set] = {'topology': _topology(mesh), 'groups': groups, 'format': 2,
-                         'vertices': mesh.fn.numVertices, 'corners': corners}
+    return {'topology': _topology(mesh), 'groups': groups, 'format': 2,
+            'vertices': mesh.fn.numVertices, 'corners': corners}
+
+
+def _save_marks(mesh, groups):
+    data = _mark_data(mesh)
+    data[mesh.uv_set] = _mark_entry(mesh, groups)
     if not cmds.attributeQuery(MARK_ATTR, node=mesh.name, exists=True):
         cmds.addAttr(mesh.name, longName=MARK_ATTR, dataType='string')
     cmds.setAttr(mesh.name + '.' + MARK_ATTR, json.dumps(data), type='string')
@@ -671,11 +689,6 @@ def show_pin_guides():
         native.set_pins(True)
 
 
-def align_and_pin(axis='H'):
-    """Compatibility entry point: v1.1 marks only; Relax applies alignment."""
-    mark(axis)
-
-
 def _constraint_positions(mesh, groups, native_pins=()):
     ids = {i for g in groups for i in g['ids']}
     proposals = [defaultdict(list), defaultdict(list)]
@@ -745,7 +758,7 @@ def clear_marks():
 
 def _rectangle(mesh, ids, axis):
     """Develop a rectangular quad lattice; reject poles, holes and UV overlaps."""
-    faces = [face for face in mesh.faces if set(face) & ids]
+    faces = [face for face in _faces_near(mesh, ids) if set(face) & ids]
     if not faces or any(len(f) != 4 or len(set(f)) != 4 for f in faces):
         raise ValueError('Straighten Shell requires a rectangular quad grid (no triangles or n-gons).')
     edges = defaultdict(list)
@@ -813,32 +826,6 @@ def _rectangle(mesh, ids, axis):
     return result, border
 
 
-def straighten_shells(axis='H', pin_border=True):
-    """Rectangularize whole selected quad shells, long side along H or V.
-
-    Custom guides on reshaped shells are replaced; native fixed pins are respected.
-    UV scale follows average original edge length for each lattice interval.
-    """
-    _axis(axis)
-    _, meshes = _selection()
-    plans = []
-    for mesh in meshes:
-        for shell in mesh.shells():
-            if mesh.pins(shell):
-                raise ValueError('Unpin the whole shell before Straighten Shell; it changes all UV coordinates.')
-            positions, border = _rectangle(mesh, shell, axis)
-            plans.append((mesh, positions, border))
-    with _undo('ShellShifter Shells'):
-        for mesh, positions, border in plans:
-            _save_marks(mesh, [g for g in _marks(mesh)
-                               if not set(g['ids']) & set(positions)])
-            mesh.write(positions)
-            if pin_border:
-                fresh = Mesh(mesh.path)
-                pairs = _border_pairs(fresh, [set(positions)])
-                _apply_auto_plan(fresh, _auto_plan(fresh, pairs, 5.0))
-
-
 def quick_straighten_quads(axis='H', max_deviation=15.0):
     """Straighten and mark selected shells; unfold the non-grid ribbons."""
     _axis(axis)
@@ -882,15 +869,7 @@ def quick_straighten_quads(axis='H', max_deviation=15.0):
                 positions = {}
                 for _, result, _ in rectangles:
                     positions.update(result)
-                in_mesh = om.MFnDependencyNode(mesh.fn.object()).findPlug('inMesh', False)
-                if in_mesh.isDestination:
-                    if pinned:
-                        u, v = mesh.fn.getUVs(mesh.uv_set)
-                        mesh.points = dict(enumerate(zip(u, v)))
-                    mesh.write({i: point for i, point in positions.items() if mesh.points[i] != point})
-                else:
-                    from uv_straight_solver import write_batch
-                    write_batch([(mesh, positions)])
+                mesh.write(positions)
                 fresh = Mesh(mesh.path)
                 pairs = _border_pairs(fresh, [shell for shell, _, guides in rectangles
                                              if guides is None])
@@ -931,13 +910,21 @@ def _selected_mesh_paths():
     selection = cmds.ls(selection=True, long=True, flatten=True) or []
     meshes = {}
     for item in selection:
-        selected = om.MSelectionList()
-        selected.add(item)
-        path = selected.getDagPath(0)
-        if path.node().hasFn(om.MFn.kTransform):
-            path.extendToShape()
-        if path.node().hasFn(om.MFn.kMesh):
-            meshes[path.fullPathName()] = path
+        names = [item]
+        if '.' not in item:  # A group or an object with several shapes: every mesh inside.
+            from uv_straight_move_overlaps import _selected_mesh_shapes
+            try:
+                names = _selected_mesh_shapes([item])
+            except RuntimeError:
+                continue  # No mesh inside.
+        for name in names:
+            selected = om.MSelectionList()
+            selected.add(name)
+            path = selected.getDagPath(0)
+            if path.node().hasFn(om.MFn.kTransform):
+                path.extendToShape()
+            if path.node().hasFn(om.MFn.kMesh):
+                meshes[path.fullPathName()] = path
     if not meshes:
         raise ValueError('Select a polygon mesh or its edges.')
     return selection, list(meshes.values())
@@ -1192,11 +1179,6 @@ def orient_selected_shells():
     return len(plans)
 
 
-def unwrap_cylinder(max_deviation=15.0):
-    """Explicit seams + hard edges; rectangularize suitable quad shells."""
-    return unwrap_from_edges(max_deviation, straighten_quads=True, use_u3d=False)
-
-
 def _ensure_unfold3d():
     if not cmds.pluginInfo('Unfold3D', query=True, loaded=True):
         cmds.loadPlugin('Unfold3D', quiet=True)
@@ -1357,12 +1339,6 @@ def rectangle_to_square(preserve_source=False):
 def square_to_rectangle(preserve_source=False):
     """Compress full-tile UVs to the bottom half: U unchanged, V multiplied by 0.5."""
     return _scale_selected_shells_v(0.5, 'To Rectangle',preserve_source)
-
-
-def _disk_shell(mesh, shell):
-    faces = [face for face in mesh.faces if set(face) <= shell]
-    edges = {tuple(sorted((a,b))) for face in faces for a,b in zip(face,face[1:]+face[:1])}
-    return len(shell)-len(edges)+len(faces) == 1
 
 
 def unwrap_from_edges(max_deviation=15.0, straighten_quads=False,
@@ -1839,10 +1815,14 @@ def _global_length_relax(positions, neighbors, locked, stiff_edges, anchors,
                   np.bincount(labels[b[cross]], weights=weights[cross], minlength=count) +
                   np.bincount(labels, weights=aw, minlength=count))
         direct=None
-        if adaptive and anchor_weight>0:
+        if anchor_weight>0 or mask.all():
             from uv_straight_solver import direct_system
-            key=(labels.tobytes(),mask.tobytes())
-            if key not in factors:factors[key]=direct_system(labels,mask,degree,a,b,weights)
+            solved=mask
+            if anchor_weight<=0:
+                # Only translation is free: ground one variable, the residual sums to zero.
+                solved=mask.copy();solved[0]=False
+            key=(labels.tobytes(),solved.tobytes())
+            if key not in factors:factors[key]=direct_system(labels,solved,degree,a,b,weights)
             direct=factors[key]
         systems.append((labels, count, mask, degree, direct))
 
@@ -2226,11 +2206,12 @@ def _surface_relax(mesh, shell, groups, native_pins, positions, scale, strain_we
             if length<1e-12: continue
             tx=(ab*ac)/length; ty=math.sqrt(max(0.,ac.length()**2-tx*tx))
             if ty<length*1e-10: continue
-            inverses.append(np.linalg.inv(np.array([[length,tx],[0.,ty*winding]])*scale))
+            height=ty*winding
+            inverses.append((1./(length*scale),-tx/(length*height*scale),1./(height*scale)))
             weights.append(length*ty)
             triangles.append([index[face[k]] for k in corners])
     if not triangles: return positions
-    tri=np.array(triangles); inv=np.array(inverses); weight=np.array(weights);weight/=weight.sum()
+    tri=np.array(triangles); i00,i01,i11=np.array(inverses).T; weight=np.array(weights);weight/=weight.sum()
     strain_edges=[]
     for edge,pairs in mesh.edge_uvs.items():
         a,b=mesh.fn.getEdgeVertices(edge)
@@ -2239,22 +2220,25 @@ def _surface_relax(mesh, shell, groups, native_pins, positions, scale, strain_we
             strain_edges.extend((index[i],index[j],length) for i,j in pairs if {i,j}<=shell)
     ea=np.array([e[0] for e in strain_edges]);eb=np.array([e[1] for e in strain_edges])
     rest=np.array([e[2] for e in strain_edges])
+    us,vs=labels[2*tri.T],labels[2*tri.T+1]
+    slots=np.concatenate((us,vs)).ravel()
+    edge_slots=np.concatenate((labels[2*ea],labels[2*eb],labels[2*ea+1],labels[2*eb+1])) if len(ea) else None
     def evaluate(values):
-        points=values[labels].reshape(-1,2)
-        edges=np.stack((points[tri[:,1]]-points[tri[:,0]],points[tri[:,2]]-points[tri[:,0]]),axis=2)
-        jac=edges@inv
-        det=jac[:,0,0]*jac[:,1,1]-jac[:,0,1]*jac[:,1,0]
+        # Written out per component: stacked 2x2 products and np.add.at were the hot spot.
+        u,v=values[us],values[vs]
+        ux,uy,vx,vy=u[1]-u[0],u[2]-u[0],v[1]-v[0],v[2]-v[0]
+        a,b,c,d=ux*i00,ux*i01+uy*i11,vx*i00,vx*i01+vy*i11
+        det=a*d-b*c
         if np.any(det<=1e-10): return float('inf'),None
-        inverse=np.empty_like(jac)
-        inverse[:,0,0]=jac[:,1,1];inverse[:,1,1]=jac[:,0,0]
-        inverse[:,0,1]=-jac[:,0,1];inverse[:,1,0]=-jac[:,1,0];inverse/=det[:,None,None]
-        energy=float(np.sum(weight*np.sum(jac*jac+inverse*inverse,axis=(1,2))))
-        transpose=inverse.transpose(0,2,1)
-        derivative=2*(jac-transpose@inverse@transpose)*weight[:,None,None]
-        derivative=derivative@inv.transpose(0,2,1)
-        gradient=np.zeros_like(points)
-        np.add.at(gradient,tri[:,1],derivative[:,:,0]);np.add.at(gradient,tri[:,2],derivative[:,:,1])
-        np.add.at(gradient,tri[:,0],-derivative.sum(axis=2))
+        norm=a*a+b*b+c*c+d*d;square=1.+1./(det*det)
+        energy=float(np.dot(weight,norm*square))
+        same=2.*weight*square;cross=2.*weight*norm/(det*det*det)
+        da,db,dc,dd=same*a-cross*d,same*b+cross*c,same*c+cross*b,same*d-cross*a
+        gu1,gu2,gv1,gv2=da*i00+db*i01,db*i11,dc*i00+dd*i01,dd*i11
+        gradient=np.bincount(slots,weights=np.concatenate((-gu1-gu2,gu1,gu2,-gv1-gv2,gv1,gv2)),minlength=count)
+        if not strain_weight or edge_slots is None:
+            return energy,gradient[free]
+        points=values[labels].reshape(-1,2)
         delta=points[ea]-points[eb];distance=np.linalg.norm(delta,axis=1)
         residual=distance/rest-1.
         # Allow small edge strain, then penalize compression/expansion. This
@@ -2262,9 +2246,9 @@ def _surface_relax(mesh, shell, groups, native_pins, positions, scale, strain_we
         edge_weight=strain_weight/len(rest)
         residual=np.sign(residual)*np.maximum(np.abs(residual)-.05,0.)
         energy+=edge_weight*np.dot(residual,residual)
-        force=(2*edge_weight*residual/rest/np.maximum(distance,1e-15))[:,None]*delta
-        np.add.at(gradient,ea,force);np.add.at(gradient,eb,-force)
-        return energy,np.bincount(labels,weights=gradient.ravel(),minlength=count)[free]
+        fu,fv=(2*edge_weight*residual/rest/np.maximum(distance,1e-15))*delta.T
+        gradient+=np.bincount(edge_slots,weights=np.concatenate((fu,-fu,fv,-fv)),minlength=count)
+        return energy,gradient[free]
     energy,gradient=evaluate(x)
     if gradient is None: return positions
     history=[]
@@ -2405,6 +2389,7 @@ def _solve_selected_shells(iterations, anchor_weight, label, relax_bridge=False,
         if key in unique:unique[key].selected.update(mesh.selected)
         else:unique[key]=mesh
     meshes=list(unique.values())
+    after_wheel=set(selection)==_wheel_selection
     from uv_straight_native import uv_edit
     with uv_edit(), _undo(label):
         try:
@@ -2417,9 +2402,9 @@ def _solve_selected_shells(iterations, anchor_weight, label, relax_bridge=False,
                 all_pins = mesh.pins(set().union(*shells)) if shells else set()
                 for shell in shells:
                     relevant = [g for g in solve_groups if set(g['ids']) & shell]
-                    # Shift-wheel guides describe a whole contour. A selected
-                    # UV identifies that shell rather than limiting its solve.
-                    whole_shell=any(g.get('solve_scope')=='shell' for g in relevant)
+                    # Right after Shift-wheel the selected UV only names the shell
+                    # with the new guides. Any other selection limits the solve.
+                    whole_shell=after_wheel and any(g.get('solve_scope')=='shell' for g in relevant)
                     unselected = set() if whole_shell else shell-mesh.selected
                     if axis is not None:
                         # Guides in the moving direction constrain the frozen
@@ -2441,7 +2426,7 @@ def _solve_selected_shells(iterations, anchor_weight, label, relax_bridge=False,
 
 
 def relax(iterations=100):
-    """Relax selected UVs, or whole touched shells carrying Shift-wheel guides."""
+    """Relax selected UVs, or the whole shell right after Shift-wheel guides."""
     _solve_selected_shells(iterations, 0.05, 'ShellShifter Relax')
 
 
@@ -2452,7 +2437,7 @@ def relax_axis(axis,iterations=100):
 
 
 def unfold(iterations=350):
-    """Unfold selected UVs, expanding shells carrying Shift-wheel guides."""
+    """Unfold selected UVs, or the whole shell right after Shift-wheel guides."""
     _solve_selected_shells(iterations, 0.005, 'ShellShifter Unfold', True)
 
 
@@ -2533,7 +2518,7 @@ def restore_done_colors():
     import uv_straight_colors as display_colors
     if not display_colors.finished_visible():
         return repaired
-    shapes = cmds.ls('*.uvStraightDoneFillBackup', objectsOnly=True, long=True) or []
+    shapes = cmds.ls('*.uvStraightDoneFillBackup', objectsOnly=True, long=True, recursive=True) or []
     with _undo('ShellShifter Restore Done Colors'):
         for shape in shapes:
             if cmds.nodeType(shape) != 'mesh':
@@ -2577,8 +2562,8 @@ def set_finished_unwrap_visible(visible):
     visible = bool(visible)
     if visible == colors.finished_visible():
         return
-    shapes = cmds.ls('*.uvStraightDoneFillBackup', objectsOnly=True, long=True, type='mesh') or []
-    outlines = cmds.ls('*.uvStraightDoneDisplayBackup', objectsOnly=True, long=True) or []
+    shapes = cmds.ls('*.uvStraightDoneFillBackup', objectsOnly=True, long=True, type='mesh', recursive=True) or []
+    outlines = cmds.ls('*.uvStraightDoneDisplayBackup', objectsOnly=True, long=True, recursive=True) or []
     with native.uv_edit():
         if shapes:
             native.restore_viewport_colors(only=shapes)

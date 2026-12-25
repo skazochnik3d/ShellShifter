@@ -119,7 +119,7 @@ def describe(material,*,tolerant=False):
         if node in nodes:continue
         if len(nodes)>1024:raise ValueError('Material network is too large: '+material)
         nodes[node]=dict(uuid=identity(node),type=cmds.nodeType(node),values=_constants(node))
-        if nodes[node]['type']!='file' and any('texture/2d' in item for item in cmds.getClassification(nodes[node]['type']) or []):
+        if nodes[node]['type'] not in ('file','psdFileTex') and any('texture/2d' in item for item in cmds.getClassification(nodes[node]['type']) or []):
             reason='Bake the procedural 2D texture to a File first: '+node
             if not tolerant:raise ValueError(reason)
             warnings.append(dict(texture=node,reason=reason))
@@ -130,7 +130,7 @@ def describe(material,*,tolerant=False):
             edges.append((source,destination));pending.append(upstream)
     files=[]
     for node,info in sorted(nodes.items()):
-        if info['type']!='file':continue
+        if info['type'] not in ('file','psdFileTex'):continue
         try:files.append(_file_descriptor(node,info,nodes,edges,roots))
         except (ValueError,RuntimeError,OSError) as error:
             if not tolerant:raise
@@ -144,6 +144,8 @@ def describe(material,*,tolerant=False):
 
 
 def _file_descriptor(node,info,nodes,edges,roots):
+    if info['type']=='psdFileTex' and cmds.getAttr(node+'.layerSetName') not in ('Composite','',None):
+        raise ValueError('PSD transfer requires the Composite layer set: '+node)
     if cmds.getAttr(node+'.useFrameExtension'):
         raise ValueError('Image sequences are not supported yet: '+node)
     _placement(node)
@@ -184,7 +186,7 @@ def _semantic(contract,live_nodes=None):
                 if fn is None or _authored_attribute(fn,key)}
         # File names are compared through the resolved path/tile descriptors,
         # so Maya's slash or relative-path normalization is harmless.
-        if data['type']=='file':values.pop('fileTextureName',None)
+        if data['type'] in ('file','psdFileTex'):values.pop('fileTextureName',None)
         result[data['uuid']]={'type':data['type'],'values':values}
     files=[]
     for texture in sorted(contract['files'],key=lambda row:row['uuid']):

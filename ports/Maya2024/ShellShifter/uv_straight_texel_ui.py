@@ -30,7 +30,8 @@ class DensityMesh:
     @property
     def shell_ids(self):
         if self._shell_ids is None:
-            _, self._shell_ids = self.fn.getUvShellsIds(self.uv_set)
+            from uv_straight_groups import uv_shells
+            _, self._shell_ids = uv_shells(self.fn, self.uv_set)
         return self._shell_ids
 
     def components(self, ids):

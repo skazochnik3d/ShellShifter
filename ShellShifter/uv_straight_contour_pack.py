@@ -545,7 +545,7 @@ def search(boxes, triangles, areas, gap, margin, rotate, static_triangles, monit
            grid=1024, backend=None):
     import time
     from uv_straight_pack_search import StageExpired, SearchStopped
-    upper = scale_limit(boxes,monitor.target_size,margin,rotate,areas)
+    upper = scale_limit(boxes,monitor.target_size,margin,rotate,areas,monitor.max_scale)
     packed_area=sum(areas)
     resumed=getattr(monitor,'resumed',False)
     upgraded=getattr(monitor,'search_upgrade',False)
@@ -686,6 +686,7 @@ def search(boxes, triangles, areas, gap, margin, rotate, static_triangles, monit
             monitor.check()
             large=parallel and len(boxes)>=SAMPLED_SEARCH_GROUPS
             low=monitor.best['scale'] if monitor.best is not None else 0.
+            if low>=monitor.max_scale:break
             if not low:
                 candidate=upper*.2
             else:
