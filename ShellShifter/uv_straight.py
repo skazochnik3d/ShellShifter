@@ -15,7 +15,7 @@ import maya.api.OpenMaya as om
 
 WINDOW = 'uvStraightQtWindowWorkspaceControl'
 PRODUCT_NAME = 'ShellShifter'
-VERSION = '1.4.269'
+VERSION = '1.4.270'
 MARK_ATTR = 'uvStraightConstraints'
 _preview = None
 _window = None
@@ -2441,46 +2441,65 @@ def unfold(iterations=350):
     _solve_selected_shells(iterations, 0.005, 'ShellShifter Unfold', True)
 
 
+_FILL_ATTRS = ('displayColors', 'materialBlend', 'displayColorChannel',
+               'displayColorAsGreyScale', 'displayRedColorChannel',
+               'displayGreenColorChannel', 'displayBlueColorChannel')
+
+
+def _fill_state(shape, prefix):
+    """The mesh display to return to, and a new name for the color set that covers it."""
+    state = {a: cmds.getAttr(shape + '.' + a) for a in _FILL_ATTRS}
+    state['current'] = (cmds.polyColorSet(shape, query=True, currentColorSet=True) or [None])[0]
+    state['set'] = prefix + uuid.uuid4().hex[:12]
+    return state
+
+
+def _show_fill(shape, name, over_checker):
+    if name not in (cmds.polyColorSet(shape, query=True, allColorSets=True) or []):
+        cmds.polyColorSet(shape, create=True, colorSet=name, representation='RGBA')
+    cmds.polyColorSet(shape, currentColorSet=True, colorSet=name)
+    cmds.setAttr(shape + '.displayColors', True)
+    cmds.setAttr(shape + '.materialBlend', 6 if over_checker else 0)
+    cmds.setAttr(shape + '.displayColorChannel', 'Diffuse', type='string')
+    cmds.setAttr(shape + '.displayColorAsGreyScale', False)
+    for channel in ('Red', 'Green', 'Blue'):
+        cmds.setAttr(shape + '.display' + channel + 'ColorChannel', True)
+
+
+def _restore_fill(shape, state):
+    sets = cmds.polyColorSet(shape, query=True, allColorSets=True) or []
+    if state['set'] in sets:
+        # Maya 2027 loses the colors on Undo of the deletion unless they are removed first.
+        cmds.polyColorSet(shape, currentColorSet=True, colorSet=state['set'])
+        cmds.polyColorPerVertex(shape + '.vtx[*]', remove=True)
+        cmds.polyColorSet(shape, delete=True, colorSet=state['set'])
+    if state['current'] in sets and state['current'] != state['set']:
+        cmds.polyColorSet(shape, currentColorSet=True, colorSet=state['current'])
+    for a in _FILL_ATTRS:
+        value = state[a]
+        if isinstance(value, str):
+            cmds.setAttr(shape + '.' + a, value, type='string')
+        else:
+            cmds.setAttr(shape + '.' + a, value)
+
+
 def _done_fill(shape, enabled, *, keep_mark=False):
     import uv_straight_colors as display_colors
     plug = shape + '.uvStraightDoneFillBackup'
     exists = cmds.objExists(plug)
-    sets = cmds.polyColorSet(shape, query=True, allColorSets=True) or []
-    attrs = ('displayColors', 'materialBlend', 'displayColorChannel',
-             'displayColorAsGreyScale', 'displayRedColorChannel',
-             'displayGreenColorChannel', 'displayBlueColorChannel')
     if exists:
         state = json.loads(cmds.getAttr(plug))
     elif enabled or keep_mark:
-        state = {a: cmds.getAttr(shape + '.' + a) for a in attrs}
-        state['current'] = (cmds.polyColorSet(shape, query=True, currentColorSet=True) or [None])[0]
-        state['set'] = 'uvStraightDone_' + uuid.uuid4().hex[:12]
+        state = _fill_state(shape, 'uvStraightDone_')
         cmds.addAttr(shape, longName='uvStraightDoneFillBackup', dataType='string', hidden=True)
         cmds.setAttr(plug, json.dumps(state), type='string')
     if enabled:
-        if state['set'] not in sets:
-            cmds.polyColorSet(shape, create=True, colorSet=state['set'], representation='RGBA')
-        cmds.polyColorSet(shape, currentColorSet=True, colorSet=state['set'])
         checker = cmds.attributeQuery('uvStraightCheckerState', node=shape, exists=True)
         color = display_colors.done_surface(checker)
+        _show_fill(shape, state['set'], checker)
         cmds.polyColorPerVertex(shape + '.vtx[*]', rgb=color[:3], alpha=color[3])
-        cmds.setAttr(shape + '.displayColors', True)
-        cmds.setAttr(shape + '.materialBlend', 6 if checker else 0)
-        cmds.setAttr(shape + '.displayColorChannel', 'Diffuse', type='string')
-        cmds.setAttr(shape + '.displayColorAsGreyScale', False)
-        for channel in ('Red', 'Green', 'Blue'):
-            cmds.setAttr(shape + '.display' + channel + 'ColorChannel', True)
     elif exists:
-        if state['set'] in sets:
-            cmds.polyColorSet(shape, delete=True, colorSet=state['set'])
-        if state['current'] in sets and state['current'] != state['set']:
-            cmds.polyColorSet(shape, currentColorSet=True, colorSet=state['current'])
-        for a in attrs:
-            value = state[a]
-            if isinstance(value, str):
-                cmds.setAttr(shape + '.' + a, value, type='string')
-            else:
-                cmds.setAttr(shape + '.' + a, value)
+        _restore_fill(shape, state)
         if not keep_mark:
             cmds.deleteAttr(plug)
 
@@ -2525,6 +2544,8 @@ def restore_done_colors():
                 continue
             if cmds.attributeQuery('uvStraightViewportPreviewState', node=shape, exists=True):
                 continue  # Keep the active preview visible.
+            if cmds.attributeQuery('uvStraightOriginalFillBackup', node=shape, exists=True):
+                continue  # The color of the overlap originals includes this one.
             try:
                 checker = cmds.attributeQuery('uvStraightCheckerState', node=shape, exists=True)
                 expected = display_colors.done_surface(checker)
@@ -2558,6 +2579,7 @@ def set_finished_unwrap_visible(visible):
     """Toggle completion colors for this scene, retaining completion marks."""
     import uv_straight_checker as checker
     import uv_straight_colors as colors
+    import uv_straight_move_overlaps as overlaps
     import uv_straight_native as native
     visible = bool(visible)
     if visible == colors.finished_visible():
@@ -2567,14 +2589,8 @@ def set_finished_unwrap_visible(visible):
     with native.uv_edit():
         if shapes:
             native.restore_viewport_colors(only=shapes)
-        with _undo('ShellShifter Finished Unwrap Meshes'):
-            if not cmds.objExists(colors.FINISHED_DISPLAY_PLUG):
-                if cmds.objExists(colors.FINISHED_DISPLAY_NODE):
-                    raise ValueError('The ShellShifter display settings name is already in use.')
-                node = cmds.createNode('network', name=colors.FINISHED_DISPLAY_NODE, skipSelect=True)
-                cmds.addAttr(node, longName=colors.FINISHED_DISPLAY_ATTR,
-                             attributeType='bool', defaultValue=True, hidden=True)
-            cmds.setAttr(colors.FINISHED_DISPLAY_PLUG, visible)
+        with _undo('ShellShifter Finished Unwrap Meshes'), overlaps.originals_lifted(shapes):
+            colors.set_display_flag(colors.FINISHED_DISPLAY_ATTR, visible)
             for shape in shapes:
                 _done_fill(shape, visible, keep_mark=True)
                 if not visible:
@@ -2607,14 +2623,13 @@ def mark_done(enabled=True):
     visible = enabled and finished_visible()
     import uv_straight_native as native
     import uv_straight_move_overlaps as overlaps
-    cleared_original_color = False
     if any(cmds.attributeQuery('uvStraightViewportPreviewState', node=shape, exists=True)
            for shape in shapes):
         # Back up the underlying display, never a temporary distortion set.
         native.restore_viewport_colors(only=shapes)
-    with _undo('ShellShifter Mark Done' if enabled else 'ShellShifter Clear Done'):
+    with _undo('ShellShifter Mark Done' if enabled else 'ShellShifter Clear Done'), overlaps.originals_lifted(shapes):
         if not enabled:
-            cleared_original_color = overlaps.hide_original_colors(shapes)
+            overlaps.hide_original_colors(shapes)
         for shape in sorted(shapes):
             import uv_straight_checker as checker
             checker_state = checker._state(shape)
@@ -2627,8 +2642,6 @@ def mark_done(enabled=True):
                 cmds.setAttr(shape+'.displayColors', visible)
         for node in sorted(transforms | shapes):
             _done_outline(node, visible, keep_mark=enabled)
-    if cleared_original_color:
-        overlaps.refresh_original_colors(only_if_active=True)
     native.refresh_viewport_colors()
     return len(shapes)
 
@@ -2775,6 +2788,7 @@ def show():
     _preview = None
     import install_shellshifter
     install_shellshifter.rename_existing_buttons()
+    install_shellshifter.install_startup()
 
 
 if __name__ == '__main__':

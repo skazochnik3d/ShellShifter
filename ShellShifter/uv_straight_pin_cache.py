@@ -12,7 +12,7 @@ import maya.api.OpenMaya as om
 
 
 class PinMeshCache:
-    def __init__(self,limit=24,face_limit=250000):
+    def __init__(self,limit=2048,face_limit=250000):
         self.entries=OrderedDict();self.limit=limit;self.face_limit=face_limit
         self.builds=0;self.hits=0
     def clear(self):self.entries.clear()
@@ -44,11 +44,11 @@ class PinMeshCache:
                 offset+=count;voffset+=vc
             mesh._pin_vertex_uvs=dict(vertex_uvs)
             entry=(om.MObjectHandle(path.node()),signature,mesh);self.entries[name]=entry;self.builds+=1
-        else:self.hits+=1
-        self.entries.move_to_end(name)
-        total=sum(len(e[2].faces) for e in self.entries.values())
-        while self.entries and (len(self.entries)>self.limit or total>self.face_limit):
-            _,removed=self.entries.popitem(last=False);total-=len(removed[2].faces)
+            self.entries.move_to_end(name)
+            total=sum(len(e[2].faces) for e in self.entries.values())
+            while self.entries and (len(self.entries)>self.limit or total>self.face_limit):
+                _,removed=self.entries.popitem(last=False);total-=len(removed[2].faces)
+        else:self.hits+=1;self.entries.move_to_end(name)
         mesh=copy(entry[2]);mesh.fn=fn;mesh.path=om.MDagPath(path)
         mesh.points=dict(enumerate(zip(u,v)));mesh._pin_coordinates=np.column_stack((u,v))
         mesh.selected=set();mesh.explicit_selected=set()

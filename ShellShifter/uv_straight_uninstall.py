@@ -6,10 +6,10 @@ import re
 import sys
 from tempfile import TemporaryDirectory
 
-from install_shellshifter import MANIFEST, RUNTIME_NAME, _is_ours
+from install_shellshifter import MANIFEST, RUNTIME_NAME, STARTUP, STARTUP_OPTION, _is_ours, startup_script
 
 FOLDER = re.compile(r'ShellShifter(?:_Installed|_[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)[0-9.]*)?)?')
-STARTUP = {
+OLD_STARTUP = {
     'uv_straight_startup.mel': b'import uv_straight_menu; uv_straight_menu.install()',
     'shellshifter_startup.mel': b'import shellshifter; shellshifter.install_menu()',
 }
@@ -67,7 +67,11 @@ def removal_plan(scripts, year):
     if not paths:
         raise ValueError('Install ShellShifter with the current drag-and-drop installer first.')
     startup = set()
-    for name, command in STARTUP.items():
+    current = scripts / STARTUP
+    if (current.is_file() and not current.is_symlink() and
+            current.read_bytes() in [startup_script('' if folder == scripts else folder.name + '/') for folder in folders]):
+        startup.add(current)
+    for name, command in OLD_STARTUP.items():
         path = scripts / name
         if path.is_file() and not path.is_symlink():
             lines = [line.strip() for line in path.read_bytes().splitlines()
@@ -165,6 +169,9 @@ def request_uninstall(manager):
     if custom:
         custom.stop()
     try:
+        import uv_straight_uvspeed
+        uv_straight_uvspeed.remove()
+        cmds.optionVar(remove=STARTUP_OPTION)
         remove_files(scripts, plan)
         for item in cmds.lsUI(type='shelfButton', long=True) or []:
             if _is_ours(cmds.shelfButton(item, query=True, annotation=True)):

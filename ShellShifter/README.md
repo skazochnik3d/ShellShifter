@@ -1,6 +1,6 @@
 # ShellShifter
 
-UV tools for **Autodesk Maya 2025 on Windows**.
+UV tools for **Autodesk Maya 2025–2027 on Windows**.
 
 Unwrap and Unfold with H/V guides, GPU packing, texel density, distortion
 display, UV checks, material-based UV selection, stacking and a custom pie menu.
@@ -344,6 +344,11 @@ appear in the Check for Updates tooltip without opening automatic error dialogs.
   cached with complete assignment validation; coordinates are always fresh.
   History-backed translations use one compact native transform per mesh.
   See `move_shells_results/REPORT_RU.md` for profiling and cold/warm timings.
+- **UVSpeed:** the ShellShifter menu of the UV Editor turns on faster selection,
+  moving and navigation for heavy scenes. Off by default.
+- **Stack by points:** nearly similar shells are joined at the same UV points
+  selected on each of them.
+- **Lessons:** the graduation caps open short clips about the functions.
 - **Keymaps:** custom shortcuts and editable pie menu.
   The default pie places Unwrap at the top, Edit Pins at the bottom, and
   Unfold/Relax, Stack/Orient, Flip/Mark H, Rotate/Mark V and Unpin/Auto H/V

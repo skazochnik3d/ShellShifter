@@ -4,7 +4,7 @@ Scene reads/commits stay on Maya's thread. Matching consumes plain arrays and
 UV topology, so the palette can run it on a cancellable background worker.
 """
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import numpy as np
 import maya.api.OpenMaya as om
@@ -19,6 +19,8 @@ STACK_UV_TOLERANCE = .05
 # them must still meet STACK_GEOMETRY_TOLERANCE.
 STACK_OUTLIER_TOLERANCE = .35
 STACK_OUTLIER_VERTICES = 2
+# How far a selected point may be from its partner, in radii of the shell.
+STACK_POINT_TOLERANCE = .1
 
 
 @dataclass
@@ -37,6 +39,7 @@ class Shell:
     scale: float
     score: tuple
     normalized_uv: np.ndarray
+    picked: list = field(default_factory=list)  # selected UVs of a shell that is not selected completely
 
 
 @dataclass
@@ -44,6 +47,7 @@ class Plan:
     groups: list
     unmatched: list
     total: int
+    placed: list = field(default_factory=list)  # shells joined by selected points: index, UVs
 
     @property
     def stacked(self):
@@ -152,6 +156,7 @@ def prepare(meshes=None):
         key = (om.MObjectHandle(mesh.fn.object()).hashCode(),mesh.uv_set)
         if key in unique:
             unique[key].selected.update(mesh.selected)
+            unique[key].explicit_selected.update(mesh.explicit_selected)
         else:
             unique[key]=mesh
     meshes=list(unique.values())
@@ -185,6 +190,8 @@ def prepare(meshes=None):
             if record is None:
                 skipped+=1
             else:
+                picked=[i for i,uv_id in enumerate(record.uv_ids) if int(uv_id) in mesh.explicit_selected]
+                record.picked=picked if len(picked)<len(record.uv_ids) else []
                 records.append(record)
     if len(records)<2:
         raise ValueError('Select at least two UV shells with matching surface topology.')
@@ -420,7 +427,76 @@ def analyse_steps(records):
                 processed+=1+len(matched)
             remaining=left
             yield (processed,len(records))
-    return Plan(groups,unmatched,len(records))
+    placed,unmatched=yield from stack_points_steps(records,unmatched)
+    return Plan(groups,unmatched,len(records),placed)
+
+
+def _place_steps(source,target):
+    """Similarity that puts the selected points of target onto those of source: the UVs of the whole target, or None.
+
+    Points are complex numbers here: a turn with a scale is one factor, a mirrored layout its conjugate.
+    """
+    a,b=(shell.uv[:,0]+1j*shell.uv[:,1] for shell in (source,target));s,t=a[source.picked],b[target.picked]
+    radius=[math.sqrt(float(np.mean(np.abs(x-x.mean())**2))) for x in (a,b)]
+    if min(radius)<=1e-12 or not all(map(math.isfinite,radius)):
+        return None
+    ratio=radius[0]/radius[1];p=int(np.argmax(np.abs(t-t.mean())));q=int(np.argmax(np.abs(t-t[p])))
+    if abs(t[p]-t[q])<=1e-12:
+        return None
+    # Two far points of target against every pair of source, the most alike in length and in distance from the middle first.
+    middle=np.abs(s-a.mean());misfit=(np.abs(np.abs(s[:,None]-s[None])-abs(t[p]-t[q])*ratio)+
+        np.abs(middle-abs(t[p]-b.mean())*ratio)[:,None]+np.abs(middle-abs(t[q]-b.mean())*ratio)[None])
+    np.fill_diagonal(misfit,np.inf)
+    order=np.argsort(misfit,axis=None,kind='stable')[:min(2000,misfit.size-len(s))];i,j=np.unravel_index(order,misfit.shape)
+    keep=np.abs(s[i]-s[j])>1e-12;i,j=i[keep],j[keep];probe=np.unique(np.linspace(0,len(t)-1,16).astype(int));found=[]
+    for mirror in (False,True):
+        x=np.conj(t) if mirror else t
+        turn=(s[j]-s[i])/(x[q]-x[p]);shift=s[i]-turn*x[p]
+        for k in range(0,len(turn),64):
+            yield None
+            gaps=np.abs((turn[k:k+64,None]*x[probe]+shift[k:k+64,None])[:,:,None]-s).min(axis=2)
+            found.extend((float(gap),mirror,complex(m),complex(o)) for gap,m,o in zip(gaps.mean(axis=1),turn[k:k+64],shift[k:k+64]))
+    found.sort(key=lambda item:item[0]);sample=np.unique(np.linspace(0,len(b)-1,200).astype(int));outline=a[::max(1,len(a)//20000)];best=None;tried=set()
+    for gap,mirror,turn,shift in found:
+        x,whole=(np.conj(t),np.conj(b)) if mirror else (t,b)
+        key=(mirror,*(complex(round(z.real,1),round(z.imag,1)) for z in (turn*x[[p,q]]+shift)/radius[0]))
+        if key in tried:continue
+        if len(tried)==40:break
+        tried.add(key);yield None
+        for _ in range(3):
+            near=np.abs((turn*x+shift)[:,None]-s).argmin(axis=1);u,w=x-x.mean(),s[near]-s[near].mean()
+            turn=np.sum(np.conj(u)*w)/np.sum(np.abs(u)**2);shift=s[near].mean()-turn*x.mean()
+        placed=turn*whole+shift
+        # Every point has its own partner, and none is far from it.
+        if (len(set(near.tolist()))!=len(s) or not np.isfinite(placed).all() or
+                np.abs(placed[target.picked]-s[near]).max()>STACK_POINT_TOLERANCE*radius[0]):
+            continue
+        # Few points fit in several ways: the rest of the shell decides, then the smallest turn.
+        apart=float(np.mean([np.abs(outline-z).min() for z in placed[sample]]))/radius[0]
+        turned=float(np.mean(np.abs((placed-placed.mean())/ratio-(b-b.mean()))))/radius[1]
+        if best is None or (round(apart,2),turned)<best[0]:
+            placed[target.picked]=s[near];best=(round(apart,2),turned),np.column_stack((placed.real,placed.imag))
+    return best and best[1]
+
+
+def stack_points_steps(records,unmatched):
+    """Join the shells that the ordinary Stack left apart and that have the same number of selected points."""
+    placed,remaining=[],sorted((i for i in unmatched if len(records[i].picked)>1 and math.isfinite(records[i].score[1])),key=lambda i:(records[i].score,i))
+    while remaining:
+        keeper=remaining.pop(0);left=[];used=len(placed)
+        for other in remaining:
+            uv=None
+            if len(records[other].picked)==len(records[keeper].picked):
+                steps=_place_steps(records[keeper],records[other])
+                try:
+                    while True:
+                        next(steps);yield (len(records)-len(remaining),len(records))
+                except StopIteration as done:uv=done.value
+            if uv is None:left.append(other)
+            else:placed.append((other,uv))
+        if len(placed)>used:unmatched=[i for i in unmatched if i!=keeper and i not in {o for o,_ in placed}]
+        remaining=left
+    return placed,unmatched
 
 
 def matched_placement(source,target,mapping):
@@ -483,11 +559,13 @@ def apply(prepared,plan,preserve_placement=False):
                 not np.array_equal(np.column_stack((u,v)),snapshot['values']) or
                 not np.array_equal(world,snapshot['world'])):
             raise ValueError('Geometry or UVs changed during stacking. Run stacking again.')
-    for keeper,targets in plan.groups:
-        source=prepared['records'][keeper]
-        for other,mapping in targets:
+    for keeper,targets in [*plan.groups,(None,plan.placed)]:
+        for other,found in targets:
             target=prepared['records'][other];index=target.mesh_index
-            after=matched_placement(source,target,mapping) if preserve_placement else source.uv[mapping]
+            if keeper is None:after=found
+            else:
+                source=prepared['records'][keeper]
+                after=matched_placement(source,target,found) if preserve_placement else source.uv[found]
             if np.array_equal(after,target.uv):
                 continue
             if index not in entries:
@@ -518,7 +596,7 @@ def apply(prepared,plan,preserve_placement=False):
                 for name in ('before','after'):
                     entry[name]=entry[name].T.tolist()
             commit(list(entries.values()))
-    return dict(groups=len(plan.groups),stacked=plan.stacked,
+    return dict(groups=len(plan.groups),stacked=plan.stacked,points=len(plan.placed),picked=sum(len(shell.picked)>0 for shell in prepared['records']),
                 changed=sum(entry['shells'] for entry in entries.values()),
                 unmatched=len(plan.unmatched)+prepared['skipped'],selected=plan.total+prepared['skipped'])
 

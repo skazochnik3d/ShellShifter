@@ -8,6 +8,8 @@ display, UV checks, material-based UV selection, stacking and a custom pie menu.
 ## Install
 
 1. Download the archive for your Maya version from [Releases](https://github.com/skazochnik3d/ShellShifter/releases).
+   Maya 2025, 2026 and 2027 share one package. For Maya 2024 use
+   [1.4.269](https://github.com/skazochnik3d/ShellShifter/releases/tag/v1.4.269).
 2. Extract the entire archive and drag **install_shellshifter.py** into Maya's 3D viewport.
 3. Click the ShellShifter logo on the Shelf to open the plugin.
 
@@ -53,6 +55,9 @@ See [service setup](docs/BUG_REPORTS_SETUP_RU.md).
   agreement, butterfly seam repair and UV-set cleanup.
 - **Move Overlaps:** move/flip, originals and stacking using the least distorted
   matching shell. UV operations support Undo.
+- **UVSpeed:** faster selection, moving and navigation in the UV Editor, switched
+  on in the ShellShifter menu of the UV Editor.
+- **Lessons:** short clips inside the plugin, opened by the graduation caps.
 - **Keymaps:** custom shortcuts and editable pie menu.
 
 Default gestures: **Shift + Space** opens the popup; **Alt + Shift + right click**
@@ -61,7 +66,7 @@ opens the pie menu; **Shift + wheel** adjusts the H/V angle with a fading displa
 ## Development
 
 - [`ShellShifter`](ShellShifter/) contains the Maya 2025–2027 runtime.
-- [`ports/Maya2024/ShellShifter`](ports/Maya2024/ShellShifter/) contains the Maya 2024 PySide2 port.
+- [`ports/Maya2024/ShellShifter`](ports/Maya2024/ShellShifter/) contains the Maya 2024 PySide2 port (1.4.269).
 - [`docs`](docs/) and [`tools`](tools/) contain packaging documentation and tools.
 - [`services`](services/) contains the optional bug-report intake service.
 

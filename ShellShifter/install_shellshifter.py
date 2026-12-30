@@ -13,6 +13,8 @@ ENGLISH_ANNOTATION = 'ShellShifter for Maya'
 LEGACY_ANNOTATION = 'UV Straight for Maya'
 SHELF_ICON = str(Path(__file__).resolve().parent / 'assets' / 'shellshifter_shelf.png')
 MANIFEST = 'ShellShifter_update_manifest.json'
+STARTUP = 'shellshifter_startup.mel'
+STARTUP_OPTION = 'shellShifterStartup'
 RUNTIME_NAME = re.compile(
     r'(?:uv_straight(?:_[a-z0-9_]+)?\.py|shellshifter\.py|install_(?:shellshifter|uv_straight)\.py'
     r'|assets/[a-zA-Z0-9_.-]+\.(?:png|svg|whl))')
@@ -50,7 +52,7 @@ def _install(source, scripts, year):
         raise ValueError('Extract the entire ShellShifter archive before installing.')
     package = json.loads(manifest.read_bytes())
     version = package.get('version', '')
-    if (package.get('product') != 'ShellShifter' or str(package.get('maya')) != year
+    if (package.get('product') != 'ShellShifter' or year not in str(package.get('maya')).split()
             or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)[0-9.]*)?', version)):
         raise ValueError('Use the ShellShifter archive for Maya ' + year + '.')
     files = {name: digest for name, digest in package['files'].items()
@@ -104,6 +106,38 @@ def _install(source, scripts, year):
     finally:
         lock.rmdir()
     return target, True
+
+
+def startup_script(folder):
+    """The menus of ShellShifter at Maya startup. folder: relative to the scripts folder, with a slash, or empty."""
+    return ('// ShellShifter menus at Maya startup.\n'
+            'if (!`about -batch` && `filetest -f (internalVar("-userScriptDir") + "%sshellshifter.py")`)\n'
+            '    evalDeferred -lowestPriority "python(\\"import sys, maya.cmds as cmds; '
+            "sys.path.insert(0, cmds.internalVar(userScriptDir=True) + '%s'); "
+            'import shellshifter; shellshifter.install_menu()\\")";\n' % (folder, folder)).encode('ascii')
+
+
+def install_startup():
+    """Once in a profile: the user may take the line out of userSetup.mel later."""
+    import maya.cmds as cmds
+
+    if cmds.optionVar(exists=STARTUP_OPTION) or cmds.about(batch=True):
+        return
+    scripts = Path(cmds.internalVar(userScriptDir=True)).resolve()
+    folder = Path(__file__).resolve().parent
+    if folder != scripts and folder.parent != scripts:
+        return  # Started from an unpacked archive.
+    setup, line = scripts / 'userSetup.mel', 'source "{}";'.format(STARTUP).encode('ascii')
+    try:
+        (scripts / STARTUP).write_bytes(startup_script('' if folder == scripts else folder.name + '/'))
+        old = setup.read_bytes() if setup.is_file() else b''
+        if line not in (text.strip() for text in old.splitlines()):
+            with setup.open('ab') as stream:
+                stream.write((b'\n' if old and not old.endswith(b'\n') else b'') + line + b'\n')
+    except OSError as error:
+        cmds.warning('ShellShifter cannot start with Maya: ' + str(error))
+        return
+    cmds.optionVar(intValue=(STARTUP_OPTION, 1))
 
 
 def _shelf_command(folder):

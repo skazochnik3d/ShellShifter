@@ -23,10 +23,9 @@ from uv_straight_changes import ChangeTracker
 from uv_straight_distortion import DistortionMesh, VectorGeometry, shell_neutral_scale
 from uv_straight_colors import DISTORTION_NEUTRAL, completion_tint, finished_visible
 from uv_straight_live_preview import LiveViewportPreview
-from uv_straight_move_overlaps import ORIGINAL_COLOR_OWNER
 # Mesh color sets add unrecorded history nodes; Undo of a modeling edit then
 # breaks the mesh. These colors are drawn by the VP2 layer instead.
-LIVE_LAYER_OWNERS = {ORIGINAL_COLOR_OWNER, 'texel_density', 'uv_groups'}
+LIVE_LAYER_OWNERS = {'texel_density', 'uv_groups'}
 ISOLATE_UNDO_NAME = 'ShellShifter: show live preview in Isolate Select'
 from uv_straight_pin_cache import PinMeshCache,explicit_uv_ids
 
@@ -50,11 +49,17 @@ def triangle_scales(a, b, c, uv_a, uv_b, uv_c):
     return max(low, 1e-15), max(high, 1e-15), area2*.5
 
 
+def _mark_text(mesh):
+    """The stored marks as text: enough to see a change, 10 times faster than their JSON."""
+    from uv_straight import MARK_ATTR
+    node = om.MFnDependencyNode(mesh.path.node())
+    return node.findPlug(MARK_ATTR, False).asString() if node.hasAttribute(MARK_ATTR) else ''
+
+
 class LivePayload:
     """Cache guide connectivity; read current UV positions without Mesh rebuilds."""
     def __init__(self, meshes, distortion_reference=None, geometry_reference=None, guide_only=False):
         from uv_straight_native import build_payload
-        import uv_straight as uv
         self.entries = []
         self.handles = [(om.MObjectHandle(mesh.path.node()),
                          om.MObjectHandle(mesh.path.transform())) for mesh in meshes]
@@ -124,10 +129,10 @@ class LivePayload:
             else:
                 self.reference_positions.append(None)
                 self.point_signatures.append(None)
-            self.entries.append((mesh, tuple(counts), tuple(ids),
-                                 uv._mark_data(mesh), build_payload([indexed]) if indexed else [], faces))
+            layout = build_payload([indexed]) if indexed else []
+            self.entries.append((mesh, tuple(counts), tuple(ids), _mark_text(mesh), layout, faces))
             # Distortion never shows guides, and its light mesh cannot follow them.
-            marked = {i for group in (uv._marks(mesh) if indexed else []) for i in group['ids']}
+            marked = {i for _, _, points in layout for i in points}
             self.marked_ids.append(frozenset(marked))
             self.selected_ids.append(tuple(sorted(marked & mesh.explicit_selected)))
 
@@ -138,14 +143,13 @@ class LivePayload:
     def read(self):
         if not self.is_valid():
             return None
-        import uv_straight as uv
         result = []
         selected_points = []
         for entry_index, (mesh, counts, ids, marks, layout, _) in enumerate(self.entries):
             # History evaluation/CPV writes may replace the internal mesh data
             # while the DAG node stays alive. Never retain that function set.
             fn = mesh.fn = om.MFnMesh(mesh.path)
-            if fn.currentUVSetName() != mesh.uv_set or uv._mark_data(mesh) != marks:
+            if fn.currentUVSetName() != mesh.uv_set or _mark_text(mesh) != marks:
                 return None
             current_counts, current_ids = fn.getAssignedUVs(mesh.uv_set)
             u, v = fn.getUVs(mesh.uv_set)
@@ -624,11 +628,12 @@ class SceneDistortion:
                 object_roots.add(owner)
                 continue
             cached = self.meshes.get(owner)
-            if cached is None:
+            if cached is None and path.isInstanced():
                 # Maya may select a different DAG instance of the same mesh.
-                owner = next((shape for shape, current in self.meshes.items()
-                              if current.is_valid() and
-                              current.entries[0][0].path.node() == path.node()), None)
+                # Do not walk every cached mesh here: with 1000 selected meshes
+                # still queued that froze Maya for up to 0.8 s per refresh.
+                owner = next((name for name in (other.fullPathName() for other in
+                              om.MDagPath.getAllPathsTo(path.node())) if name in self.meshes), None)
                 cached = self.meshes.get(owner)
             if not path.isVisible():
                 continue
@@ -795,6 +800,8 @@ class QtAnnotations(QtCore.QObject):
                                                 self.distortion_geometry_reference)
         self.distortion_clock = QtCore.QElapsedTimer()
         self.distortion_clock.start()
+        self.publish_clock = QtCore.QElapsedTimer()
+        self.publish_clock.start()
         self.force_distortion = True
         self.distortion_pending = False
         self.distortion_interval = 16
@@ -1448,7 +1455,7 @@ class QtAnnotations(QtCore.QObject):
     def _retire_layers_for_history(self):
         """Stop all native paint immediately when Maya reports Undo/Redo."""
         self.live_viewport_preview.clear()
-        self.live_payload = None
+        self.guide_payload_source = None  # Kept, but read and validated again before it is shown.
         self.scene_distortion.invalidate_history()
         self.payload = []
         self.selected_pin_points = []
@@ -1486,7 +1493,8 @@ class QtAnnotations(QtCore.QObject):
             self.changes.invalidate()  # Discover the first newly assigned guide.
         started = time.perf_counter()
         self.refresh()
-        if self.viewport_override_owner in LIVE_LAYER_OWNERS or self.viewport_display_clock.elapsed() >= 1000:
+        if self.viewport_override_owner in LIVE_LAYER_OWNERS or (
+                self.viewport_display_clock.elapsed() >= 1000 and not self.distortion_pending):
             self._safe_publish_viewport()
         # Keep idle polling sparse; UV drags and explicit ShellShifter actions
         # schedule their own live refreshes.
@@ -1557,7 +1565,11 @@ class QtAnnotations(QtCore.QObject):
                     for shape in check_marks:
                         if shape in selected_shape_set:
                             path = self.scope_watch[shape].path
-                            self.guide_presence[shape] = om.MFnDependencyNode(path.node()).hasAttribute(uv.MARK_ATTR)
+                            # Unpinning leaves the attribute with empty groups. Nothing is drawn for
+                            # those meshes, so do not build the topology of hundreds of them.
+                            node = om.MFnDependencyNode(path.node())
+                            self.guide_presence[shape] = (node.hasAttribute(uv.MARK_ATTR) and
+                                                          '"ids"' in node.findPlug(uv.MARK_ATTR, False).asString())
                     self.guide_presence = {shape: self.guide_presence.get(shape, False) for shape in selected_shapes}
                 guide_shapes = [shape for shape in selected_shapes if self.guide_presence.get(shape)]
                 # Guide segments are consumed only by UV-editor layers. Keep
@@ -1582,8 +1594,9 @@ class QtAnnotations(QtCore.QObject):
                         meshes = selected_guide_meshes(guide_shapes,self.pin_mesh_cache) if needs_guides else []
                     except (ValueError, RuntimeError):
                         meshes = []
-                    self.marked_groups = sum(len(uv._marks(mesh)) for mesh in meshes)
                     self.live_payload = LivePayload(meshes,self.distortion_reference,guide_only=True)
+                    self.marked_groups = sum(color != (1., 1., 1.) for entry in self.live_payload.entries
+                                             for color, _, _ in entry[4])  # White: corners of two groups.
                     current = self.live_payload.read()
                     self.payload_builds += 1
                 if current is not None:self.guide_payload_source=self.live_payload
@@ -1630,7 +1643,14 @@ class QtAnnotations(QtCore.QObject):
                     self.distortion_pending = self.scene_distortion.processing
                 elif self.distortion_enabled:
                     self.distortion_pending = True
-                if self.distortion_enabled:
+                # New colors make Maya redraw the whole selection a little later:
+                # 0.8 s with 1000 selected meshes, a slice takes 0.02 s. Publish the
+                # first and the last slice at once, those between every 3 seconds.
+                hold = (self.distortion_enabled and self.distortion_pending and
+                        not selection_changed and not self.changes.scope_dirty and
+                        not self.uv_dragging and not self.range_dragging and
+                        self.publish_clock.elapsed() < 3000)
+                if self.distortion_enabled and not hold:
                     # Apply the selection filter even inside the calculation
                     # throttle so deselection clears UV ghosts immediately.
                     self.distortion_payload = self.scene_distortion.selected_uv_payload() if editors else []
@@ -1644,7 +1664,9 @@ class QtAnnotations(QtCore.QObject):
                 self.changes.watch(watched)
                 self.changes.clean()
                 self.coordinate_updates += 1
-                self._safe_publish_viewport()
+                if not hold:
+                    self._safe_publish_viewport()
+                    self.publish_clock.restart()
             try:
                 self._sync_viewport_isolation()
             except (RuntimeError, ValueError) as error:
@@ -1775,7 +1797,7 @@ class QtAnnotations(QtCore.QObject):
             self.history_revision = self.changes.history_revision
             # Retained payloads validate handles and UV topology with a fresh
             # MFnMesh before reuse, even when selection text did not change.
-            self.live_payload = None
+            self.guide_payload_source = None
             self.scene_distortion.invalidate_history()
             self.payload = []
             self.selected_pin_points = []

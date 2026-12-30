@@ -1,6 +1,7 @@
 """Adaptive marking menus: Alt+Shift+RMB, scoped by Maya's UV/model bindings."""
 from functools import partial
 import json
+import sys
 import maya.cmds as cmds
 from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import wrapInstance, isValid
@@ -342,7 +343,9 @@ class MenuManager(QtCore.QObject):
                 if control:
                     controls.add(control)
         self.refresh_tools_menus()
+        import uv_straight_uvspeed
         with _no_undo():
+            uv_straight_uvspeed.attach_menus()
             for control, menu in list(self.menus.items()):
                 if control not in controls or not cmds.popupMenu(menu, exists=True):
                     if cmds.popupMenu(menu, exists=True):
@@ -433,7 +436,9 @@ class MenuManager(QtCore.QObject):
             return
         self.cleanup_timer.stop()
         from uv_straight_native import _no_undo
+        import uv_straight_uvspeed
         with _no_undo():
+            uv_straight_uvspeed.detach_menus()
             for menu in self.menus.values():
                 if cmds.popupMenu(menu, exists=True):
                     cmds.deleteUI(menu)
@@ -461,6 +466,10 @@ def install():
     custom.ensure_manager()
     if cmds.about(batch=True):
         return
+    import uv_straight_export
+    uv_straight_export.start()
+    import uv_straight_uvspeed
+    uv_straight_uvspeed.start()
     if _manager is not None and _manager.stopping:
         # Hold the retiring manager alive until its menus can be removed.
         MenuManager._finish_stop(_manager)
@@ -476,6 +485,9 @@ def install():
 
 def uninstall():
     global _manager
+    export = sys.modules.get('uv_straight_export')
+    if export is not None:
+        export.stop()
     if _manager is not None:
         # Use the current cleanup even when the live object predates this module.
         MenuManager.stop(_manager)

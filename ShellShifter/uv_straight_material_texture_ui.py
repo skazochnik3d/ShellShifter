@@ -796,6 +796,9 @@ class TexturePanel(QtWidgets.QFrame):
             self.update_header(rows)
             signature=repr((rows,self.show_all))
             if material and not self.collapsed and signature!=self.signature:
+                focused = QtWidgets.QApplication.focusWidget()
+                focused_key = next((key for key, card in self.cards.items() if focused is not None and
+                                    (card is focused or card.isAncestorOf(focused))), None)
                 self.clear_cards()
                 connected_rows = sorted((row for row in rows if row['connected']),
                                         key=lambda row: row['key'] != 'base_color')
@@ -804,6 +807,8 @@ class TexturePanel(QtWidgets.QFrame):
                     card = TextureCard(self, row, first=not index)
                     self.cards[row['key']] = card
                     self.grid.addWidget(card, index, 0)
+                if focused_key in self.cards:
+                    self.cards[focused_key].setFocus()
                 count = len(self.cards)
                 # The sheet keeps its footer in view; past seven rows the map list scrolls.
                 self.maps.setFixedHeight(min(count, self.MAX_ROWS) * TextureCard.ROW_HEIGHT)
@@ -832,6 +837,9 @@ class TexturePanel(QtWidgets.QFrame):
 
     def clear_cards(self):
         self.revision+=1;self.pool.clear();self.pending.clear();self.cards.clear()
+        # Hiding a focused row passes the focus to another widget, and the scroll areas jump to it.
+        focused=QtWidgets.QApplication.focusWidget()
+        if focused is not None and self.content.isAncestorOf(focused):focused.clearFocus()
         while self.grid.count():
             item=self.grid.takeAt(0);widget=item.widget()
             if widget is not None:widget.hide();widget.deleteLater()

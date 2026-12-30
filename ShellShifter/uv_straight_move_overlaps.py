@@ -13,8 +13,10 @@ stack nor moved.
 from __future__ import annotations
 
 from collections import Counter,defaultdict,OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Sequence, Tuple
+import hashlib
 import json
 import math
 
@@ -28,11 +30,11 @@ VERSION = "1.3.3"
 OVERLAP_THRESHOLD = 0.5
 GEOMETRY_EPSILON = 1.0e-10
 TILE_EPSILON = 1.0e-6
-ORIGINAL_COLOR_OPTION = "uvStraightMoveOverlapOriginalColor"
-ORIGINAL_COLOR_OWNER = "move_overlaps_originals"
 ORIGINAL_RGBA = (1.0, 0.72, 0.04, 1.0)
 ORIGINAL_ATTR = "uvStraightMoveOverlapOriginals"
 ORIGINAL_COLOR_HIDDEN_ATTR = "uvStraightMoveOverlapColorHidden"
+ORIGINAL_FILL_ATTR = "uvStraightOriginalFillBackup"
+ORIGINAL_FILL_PREFIX = "uvStraightOriginal_"
 
 
 @dataclass(frozen=True)
@@ -221,67 +223,146 @@ def _shells_from_selection() -> List[Shell]:
 
 
 def original_color_visible() -> bool:
-    return (bool(cmds.optionVar(query=ORIGINAL_COLOR_OPTION))
-            if cmds.optionVar(exists=ORIGINAL_COLOR_OPTION) else True)
+    from uv_straight_colors import originals_visible
+    return originals_visible()
 
 
-def original_shells(*, visible_only=False) -> List[Shell]:
-    """Resolve scene-persistent originals for their current shape paths."""
-    _migrate_legacy_originals()
-    result = []
-    for shape in _original_shapes():
-        color_hidden = shape + "." + ORIGINAL_COLOR_HIDDEN_ATTR
-        if visible_only and cmds.objExists(color_hidden) and cmds.getAttr(color_hidden):
+def _original_fill(shape: str):
+    """The display under the original color; None when the mesh does not show it."""
+    if not cmds.attributeQuery(ORIGINAL_FILL_ATTR, node=shape, exists=True):
+        return None
+    return json.loads(cmds.getAttr(shape + "." + ORIGINAL_FILL_ATTR))
+
+
+def base_display_colors(shape: str) -> bool:
+    state = _original_fill(shape)
+    return cmds.getAttr(shape + ".displayColors") if state is None else state["displayColors"]
+
+
+def _original_faces(shape: str) -> list:
+    """Faces of the originals that are still whole UV shells."""
+    face_sets = _original_face_sets(shape)
+    shells, _ = _extract_shells(shape, (0, 0), False)
+    return sorted(face for shell in shells if shell.face_ids in face_sets for face in shell.face_ids)
+
+
+def _original_under(shape: str) -> Tuple[bool, bool]:
+    """Is there a visible Done color and a checker under the original color?"""
+    from uv_straight_colors import finished_visible
+    return (finished_visible() and cmds.attributeQuery("uvStraightDoneFillBackup", node=shape, exists=True),
+            cmds.attributeQuery("uvStraightCheckerState", node=shape, exists=True))
+
+
+def _original_look(shape: str):
+    """Fingerprint of the original color a mesh has to show; None for no color."""
+    hidden = shape + "." + ORIGINAL_COLOR_HIDDEN_ATTR
+    if not original_color_visible() or cmds.objExists(hidden) and cmds.getAttr(hidden):
+        return None
+    fn = _mesh_fn(shape)
+    uv_set = fn.currentUVSetName()
+    faces = _original_data(shape).get(uv_set)
+    if not faces:
+        return None
+    return hashlib.md5(repr((uv_set, fn.numPolygons, faces, _original_under(shape))).encode()).hexdigest()
+
+
+def _original_color_plan(*, only_new=False) -> list:
+    """(shape, look, faces) of the meshes whose original color is out of date."""
+    plan = []
+    originals = set(_original_shapes())
+    filled = set(cmds.ls("*." + ORIGINAL_FILL_ATTR, objectsOnly=True, long=True, recursive=True) or [])
+    for shape in sorted(originals - filled if only_new else originals | filled):
+        if cmds.attributeQuery("uvStraightViewportPreviewState", node=shape, exists=True):
+            continue  # A preview of an older version; the display manager removes it first.
+        look, state = _original_look(shape), _original_fill(shape)
+        if state is None and look is None:
             continue
-        face_sets = _original_face_sets(shape)
-        shells, _ = _extract_shells(shape, (0, 0), False)
-        result.extend(shell for shell in shells if shell.face_ids in face_sets)
-    return result
+        if (state is not None and state["look"] == look and cmds.getAttr(shape + ".displayColors") and
+                cmds.polyColorSet(shape, query=True, currentColorSet=True) == [state["set"]]):
+            continue
+        faces = _original_faces(shape) if look else []
+        if faces or state is not None:
+            plan.append((shape, look, faces))
+    return plan
 
 
-def original_color_payload() -> list:
-    """Only faces belonging to visible originals have an overlay color."""
-    original_faces = defaultdict(set)
-    for shell in original_shells(visible_only=True):
-        original_faces[shell.shape].update(shell.face_ids)
-    return [(shape, face_id, ORIGINAL_RGBA)
-            for shape, faces in original_faces.items() for face_id in sorted(faces)]
+def _remove_original_fill(shape: str) -> None:
+    import uv_straight as uv
+    state = _original_fill(shape)
+    if state is not None:
+        uv._restore_fill(shape, state)
+        cmds.deleteAttr(shape + "." + ORIGINAL_FILL_ATTR)
+        return
+    # Separate and Combine copy the color set to a new mesh, but not the hidden attribute.
+    names = [name for name in cmds.polyColorSet(shape, query=True, allColorSets=True) or []
+             if name.startswith(ORIGINAL_FILL_PREFIX)]
+    if names:
+        shown = (cmds.polyColorSet(shape, query=True, currentColorSet=True) or [None])[0] in names
+        for name in names:
+            cmds.polyColorSet(shape, delete=True, colorSet=name)
+        if shown:
+            cmds.setAttr(shape + ".displayColors", False)
 
 
-def refresh_original_colors(*, only_if_active=False) -> list:
-    """Update the transient viewport color layer and return its payload."""
-    if cmds.about(batch=True):
-        return original_color_payload() if not only_if_active and original_color_visible() else []
-    import uv_straight_native as native
-    if only_if_active and getattr(native._manager, 'viewport_override_owner', None) != ORIGINAL_COLOR_OWNER:
-        return []
-    payload = original_color_payload() if original_color_visible() else []
-    if payload:
-        native.set_viewport_overlay(payload, ORIGINAL_COLOR_OWNER)
-    else:
-        native.clear_viewport_overlay(ORIGINAL_COLOR_OWNER)
-    return payload
+def _paint_originals(plan) -> None:
+    """Color sets lie on the mesh itself, so nearby objects are never covered. Runs in the caller's undo chunk."""
+    import uv_straight as uv
+    from uv_straight_checker import _face_components
+    from uv_straight_colors import done_surface
+    for shape, look, faces in plan:
+        _remove_original_fill(shape)
+        if not faces:
+            continue
+        state = dict(uv._fill_state(shape, ORIGINAL_FILL_PREFIX), look=look)
+        cmds.addAttr(shape, longName=ORIGINAL_FILL_ATTR, dataType="string", hidden=True)
+        cmds.setAttr(shape + "." + ORIGINAL_FILL_ATTR, json.dumps(state), type="string")
+        done, checker = _original_under(shape)
+        uv._show_fill(shape, state["set"], done and checker)
+        if done:
+            color = done_surface(checker)
+            cmds.polyColorPerVertex(shape + ".vtx[*]", rgb=color[:3], alpha=color[3])
+        # Faces without a color of their own show the material.
+        cmds.polyColorPerVertex(_face_components(shape, faces), rgb=ORIGINAL_RGBA[:3], alpha=ORIGINAL_RGBA[3])
 
 
-def hide_original_colors(shapes) -> bool:
+@contextmanager
+def originals_lifted(shapes):
+    """Take the original color off while the display under it changes, inside the caller's undo chunk."""
+    lifted = [shape for shape in shapes if _original_fill(shape) is not None]
+    for shape in lifted:
+        _remove_original_fill(shape)
+    yield
+    looks = [(shape, _original_look(shape)) for shape in lifted]
+    _paint_originals([(shape, look, _original_faces(shape)) for shape, look in looks if look])
+
+
+def color_old_originals() -> None:
+    """Scenes from older versions keep the originals without their color."""
+    plan = _original_color_plan(only_new=True)
+    if not plan:
+        return
+    import uv_straight as uv
+    with uv._undo('ShellShifter Originals Color'):
+        _paint_originals(plan)
+
+
+def hide_original_colors(shapes) -> None:
     """Persist a display-only clear without changing the preferred UV originals."""
-    changed = False
     for shape in shapes:
         if not cmds.attributeQuery(ORIGINAL_ATTR, node=shape, exists=True):
             continue
         plug = shape + "." + ORIGINAL_COLOR_HIDDEN_ATTR
         if not cmds.objExists(plug):
             cmds.addAttr(shape, longName=ORIGINAL_COLOR_HIDDEN_ATTR, attributeType="bool", hidden=True)
-        elif cmds.getAttr(plug):
-            continue
         cmds.setAttr(plug, True)
-        changed = True
-    return changed
 
 
 def set_original_color_visible(enabled: bool) -> bool:
-    cmds.optionVar(intValue=(ORIGINAL_COLOR_OPTION, int(bool(enabled))))
-    refresh_original_colors()
+    import uv_straight as uv
+    import uv_straight_colors as colors
+    with uv._undo('ShellShifter Originals Color'):
+        colors.set_display_flag(colors.ORIGINALS_DISPLAY_ATTR, bool(enabled))
+        _paint_originals(_original_color_plan())
     return bool(enabled)
 
 
@@ -301,9 +382,9 @@ def set_originals_from_selection() -> int:
             plug = shape + "." + ORIGINAL_COLOR_HIDDEN_ATTR
             if cmds.objExists(plug):
                 cmds.deleteAttr(plug)
+        _paint_originals(_original_color_plan())
     added = _stored_original_keys() - before
     _last_analysis = None
-    refresh_original_colors()
     return len(added)
 
 
@@ -320,9 +401,11 @@ def clear_originals_from_selection() -> int:
     with uv._undo('ShellShifter Remove Overlap Originals'):
         for shape, face_sets in by_shape.items():
             _write_original_face_sets(shape, _original_face_sets(shape) - face_sets)
+            if _original_fill(shape) is None:
+                _remove_original_fill(shape)  # A color set left by Separate or Combine.
+        _paint_originals(_original_color_plan())
     removed = before - _stored_original_keys()
     _last_analysis = None
-    refresh_original_colors()
     return len(removed)
 
 
@@ -339,10 +422,10 @@ def clear_originals() -> int:
                 for attr in (ORIGINAL_ATTR, ORIGINAL_COLOR_HIDDEN_ATTR):
                     if cmds.attributeQuery(attr, node=shape, exists=True):
                         cmds.deleteAttr(shape + "." + attr)
+            _paint_originals(_original_color_plan())
     _preferred_originals = set()
     _legacy_originals_migrated = True
     _last_analysis = None
-    refresh_original_colors()
     return count
 
 

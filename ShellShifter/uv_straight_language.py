@@ -161,6 +161,7 @@ TOOLTIPS = {
     'Stacking stopped. UVs were not changed.': 'Стакинг остановлен. UV не изменены.',
     'Stacking stopped when the window closed.': 'Стакинг остановлен: окно закрыто.',
     'No matching shells found in the selection.': 'В выделении нет совпадающих шеллов.',
+    'Selected points do not match. Select the same points on each shell, two or more.': 'Выделенные точки не совпадают. Выдели на каждом шелле одни и те же точки, не меньше двух.',
     'Scene changed. Run UV Set Cleanup on selected meshes or groups.': 'Сцена изменилась. Запусти UV Set Cleanup на выделенных мешах или группах.',
     'Checking UV sets...': 'Проверка UV-наборов...',
     'Add a UV set to keep. The first tag is the cleanup destination.': 'Добавь UV-набор для сохранения. Первый тег — целевой набор очистки.',
@@ -217,7 +218,7 @@ TOOLTIPS = {
     'Double-click: select the shells. Right-click: group actions.': 'Двойной клик выделяет шеллы группы, ПКМ открывает действия с группой.',
     'Click a result to select and frame its UV shells.\nCtrl / Shift selects multiple groups.': 'Нажми на результат, чтобы выделить и показать его шеллы.\nCtrl или Shift позволяет выделить несколько групп.',
     'Select the source mesh first, then the target meshes, and click Transfer UVs.\nUV coordinates and seams from the first mesh are copied to the current UV sets of the others.\nIncompatible meshes are skipped with a notification.\nThe source stays unchanged. All changes are one Undo. Click again to cancel the search.': 'Выбери меш-источник, затем целевые меши и нажми Transfer UVs.\nКоординаты и швы UV копируются в текущие UV-наборы целей. Несовместимые меши пропускаются с уведомлением.\nИсточник сохраняется. Перенос отменяется одним Undo. Повторный клик останавливает поиск.',
-    'Stack selected shells with matching topology and similar geometry.\nThe least distorted shell is the reference for the UV alignment.\nOnly current UV sets change. Click again to stop the search.': 'Совместить выделенные шеллы с одинаковой топологией и похожей геометрией.\nЗа образец берётся шелл с наименьшими искажениями. Операция применяется к текущим наборам UV. Повторный клик останавливает поиск.',
+    'Stack selected shells with matching topology and similar geometry.\nThe least distorted shell is the reference for the UV alignment.\nShells that differ slightly: select the same UV points on each, and Stack joins them at these points.\nOnly current UV sets change. Click again to stop the search.': 'Совместить выделенные шеллы с одинаковой топологией и похожей геометрией.\nЗа образец берётся шелл с наименьшими искажениями.\nЕсли шеллы немного отличаются, выдели на каждом одни и те же точки UV: Stack соединит их по этим точкам.\nОперация применяется к текущим наборам UV. Повторный клик останавливает поиск.',
     'Refresh assigned materials': 'Обновить список назначенных материалов.',
     'Choose a material to select its UVs and view its textures.': 'Выбери материал, чтобы выделить его UV и увидеть его текстуры.',
     'Assign multiple textures by set name and map type. Drop files or a folder onto Assign or Materials. Only files directly inside a folder are read.': 'Назначить сразу несколько текстур по имени сета и типу карты. Перетащи файлы или папку на Assign или Materials. Из папки читаются файлы верхнего уровня.',
@@ -308,6 +309,7 @@ TOOLTIPS = {
 }
 
 _PATTERNS = tuple((re.compile(source), target) for source, target in (
+    (r'Lesson: (.+)', r'Урок: \1'),
     (r'Find folds within shells and overlapping shells with less than (\d+%) agreement of their combined UV area\.\nMatching stacks and touching borders are ignored\. Click again to stop\.',
      r'Найти складки внутри шеллов и наложения с совпадением площади менее \1.\nСовпадающие стаки и соприкасающиеся границы пропускаются. Нажми ещё раз, чтобы остановить проверку.'),
     (r'Relax selected UVs only along ([UV]) \((?:horizontal|vertical)\)\. The other coordinate stays fixed\. Right after Shift \+ wheel pins, the entire shell changes; otherwise only selected UVs do\.',
@@ -362,6 +364,10 @@ _PATTERNS = tuple((re.compile(source), target) for source, target in (
     (r'Matched (\d+) shells? in (\d+) groups?\. Unmatched: (\d+)\.', r'Сопоставлено шеллов: \1, групп: \2. Без пары: \3.'),
     (r'Stacked (\d+) shells? in (\d+) groups?\.', r'Собрано в стаки шеллов: \1, групп: \2.'),
     (r'Stacked (\d+) shells? in (\d+) groups?\. Unmatched: (\d+)\.', r'Собрано в стаки шеллов: \1, групп: \2. Без пары: \3.'),
+    (r'Stacked by points: (\d+)\.', r'Собрано по точкам: \1.'),
+    (r'Stacked by points: (\d+)\. Unmatched: (\d+)\.', r'Собрано по точкам: \1. Без пары: \2.'),
+    (r'Stacked (\d+) shells? in (\d+) groups?\. Stacked by points: (\d+)\.', r'Собрано в стаки шеллов: \1, групп: \2. Собрано по точкам: \3.'),
+    (r'Stacked (\d+) shells? in (\d+) groups?\. Stacked by points: (\d+)\. Unmatched: (\d+)\.', r'Собрано в стаки шеллов: \1, групп: \2. Собрано по точкам: \3. Без пары: \4.'),
     (r'Checking UV sets: (\d+) / (\d+)', r'Проверка UV-наборов: \1 / \2'),
     (r'Checked (\d+) meshes\. No eligible UV sets to clean\.', r'Проверено мешей: \1. Подходящих для очистки UV-наборов нет.'),
     (r'Checked (\d+) meshes\. Cleaning (\d+) meshes\.\.\.', r'Проверено мешей: \1. Очистка мешей: \2...'),
@@ -402,6 +408,7 @@ for _first, _second in (
 
 # Status and error messages. {} marks a value; values with spaces (nested messages) are translated too.
 _MESSAGES = {
+    'Tutorials: lesson icons next to functions': 'Обучение: иконки уроков у функций',
     # Packing card and the packing progress window
     'Stopped before a complete layout. UVs unchanged.': 'Остановлено до полной раскладки. UV не изменены.',
     'Packed {n} shells in {n} s': 'Упаковано шеллов: {} за {} с',

@@ -56,7 +56,7 @@ class StackController(QtCore.QObject):
         self.signals.finished.connect(self.finished,QtCore.Qt.QueuedConnection)
         self.button=ActionButton(self.CAPTION,'stack')
         self.button.setObjectName('stackSimilarShells')
-        self.button.setToolTip('Stack selected shells with matching topology and similar geometry.\nThe least distorted shell is the reference for the UV alignment.\nOnly current UV sets change. Click again to stop the search.')
+        self.button.setToolTip('Stack selected shells with matching topology and similar geometry.\nThe least distorted shell is the reference for the UV alignment.\nShells that differ slightly: select the same UV points on each, and Stack joins them at these points.\nOnly current UV sets change. Click again to stop the search.')
         self.button.setFixedHeight(28)
         self.button.clicked.connect(self.start_or_cancel)
         (layout if button_layout is None else button_layout).addWidget(self.button)
@@ -113,11 +113,16 @@ class StackController(QtCore.QObject):
             if ticket.error:raise ValueError(ticket.error)
             if ticket.plan is None:raise ValueError('Stacking did not finish.')
             result=stack.apply(prepared,ticket.plan,preserve_placement=self.PRESERVE_PLACEMENT)
-            if not result['groups']:
-                text='No matching shells found in the selection.'
+            if not result['groups'] and result['points']:
+                text=''
+            elif not result['groups']:
+                text=('Selected points do not match. Select the same points on each shell, two or more.' if result['picked']>1
+                      else 'No matching shells found in the selection.')
             else:
                 text=('Matched' if self.PRESERVE_PLACEMENT else 'Stacked')+' {} shell{} in {} group{}.'.format(result['stacked'],'' if result['stacked']==1 else 's',
                        result['groups'],'' if result['groups']==1 else 's')
+            if result['points']:
+                text=(text+' Stacked by points: {}.'.format(result['points'])).strip()
             if result['unmatched']:
                 text+=' Unmatched: {}.'.format(result['unmatched'])
             self.status.setText(text)

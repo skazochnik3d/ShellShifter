@@ -1,9 +1,9 @@
-ShellShifter 1.4.269 — installation for Maya 2025
+ShellShifter 1.4.270 — installation for Maya 2025–2027
 ==================================================
 
 Requirements
 ------------
-Tested environment: Windows, Autodesk Maya 2025.
+Tested environment: Windows, Autodesk Maya 2025–2027.
 Uses Maya's bundled Python, Qt and NumPy; no separate Python packages needed.
 GPU packing requires OpenCL 1.2, double precision (FP64) and an OpenCL-enabled
 graphics driver. CUDA Toolkit, PyOpenCL and UVPackmaster are not required.
@@ -12,7 +12,7 @@ Unwrap Mesh uses Maya's standard Unfold3D plug-in.
 Installation
 ------------
 1. Extract the entire ZIP to a temporary folder.
-2. In Maya 2025, select the Shelf tab for the new button.
+2. In Maya 2025–2027, select the Shelf tab for the new button.
 3. Drag install_shellshifter.py into the 3D viewport.
 4. Maya copies the plugin into its scripts directory and saves the Shelf button.
    If ShellShifter was already loaded, restart Maya after saving your scene.
@@ -24,7 +24,7 @@ Open Windows > General Editors > Script Editor, select its Python tab and
 run the following code, replacing the example with your extracted folder:
 
     import runpy
-    folder = r'C:\path\to\ShellShifter_1.4.269'
+    folder = r'C:\path\to\ShellShifter_1.4.270'
     runpy.run_path(folder + '/install_shellshifter.py')['onMayaDroppedPythonFile']()
 
 This runs the same installer, adds the shelf button and opens the panel.

@@ -13,7 +13,6 @@ STATE = 'uvStraightCheckerState'
 NODES = 'uvStraightCheckerNodes'
 ORIGINAL = 'uvStraightOriginalMaterial'
 PREVIEW_SHADER = 'uvStraightPreviewShader'
-VISIBILITY_OPTION = 'shellShifterDisplayChecker'
 # Scene-linear greys: softer contrast than pure black/white in the viewport.
 CHECKER_DARK = (.22, .22, .22)
 CHECKER_LIGHT = (.55, .55, .55)
@@ -168,6 +167,7 @@ def _face_components(shape, faces):
 
 
 def _snapshot(shape):
+    from uv_straight_move_overlaps import base_display_colors
     sel = om.MSelectionList()
     sel.add(shape)
     path = sel.getDagPath(0)
@@ -186,13 +186,19 @@ def _snapshot(shape):
         assignments.append({'uuid': cmds.ls(name, uuid=True)[0],
                             'name': name, 'faces': faces})
     return {'assignments': assignments, 'faces': fn.numPolygons,
-            'displayColors': cmds.getAttr(shape + '.displayColors'),
+            'displayColors': base_display_colors(shape),
             'uvSet': fn.currentUVSetName(),
             'defaultUV': fn.getUVSetNames()[0] == fn.currentUVSetName() == 'map1'}
 
 
 def visible():
-    return not cmds.optionVar(exists=VISIBILITY_OPTION) or bool(cmds.optionVar(query=VISIBILITY_OPTION))
+    from uv_straight_colors import CHECKER_DISPLAY_PLUG
+    if cmds.objExists(CHECKER_DISPLAY_PLUG):
+        return bool(cmds.getAttr(CHECKER_DISPLAY_PLUG))
+    # Scenes from older versions keep only the result: a hidden group shows its original material.
+    return not any(cmds.attributeQuery(PREVIEW_SHADER, node=group, exists=True) and _checker_shader(group) !=
+                   (cmds.listConnections(group + '.surfaceShader', source=True, destination=False) or [])
+                   for group in cmds.ls(type='shadingEngine') or [])
 
 
 def _checker_shader(group):
@@ -233,10 +239,12 @@ def _set_group_visibility(value):
 
 
 def set_visible(value):
-    from uv_straight_native import _no_undo
-    with _no_undo():
+    """A step of Undo: Maya crashes on a later Undo or Redo when the groups change behind its back."""
+    import uv_straight as uv
+    from uv_straight_colors import CHECKER_DISPLAY_ATTR, set_display_flag
+    with uv._undo('ShellShifter Checker Visibility'):
+        set_display_flag(CHECKER_DISPLAY_ATTR, bool(value))
         _set_group_visibility(value)
-    cmds.optionVar(intValue=(VISIBILITY_OPTION, int(value)))
 
 
 def _helpers(shape, group_cache=None):
@@ -452,6 +460,7 @@ def _broken_preview(shape):
 def apply(tiles=16, style=None, *, existing_only=False):
     import uv_straight as uv
     from uv_straight_colors import finished_visible
+    from uv_straight_move_overlaps import originals_lifted
     show_finished = finished_visible()
     style = _validate_style(preferred_style() if style is None else style)
     if tiles is not None:
@@ -484,7 +493,7 @@ def apply(tiles=16, style=None, *, existing_only=False):
             representative = members[0]
             shared_updates.update(dict.fromkeys(members, representative))
 
-    with uv._undo('ShellShifter Checker'):
+    with uv._undo('ShellShifter Checker'), originals_lifted(shapes):
         try:
             networks = {}
             memberships = defaultdict(list)
@@ -613,6 +622,7 @@ def resize(tiles=None, factor=None):
 def remove(*, shapes=None):
     import uv_straight as uv
     from uv_straight_colors import finished_visible
+    from uv_straight_move_overlaps import base_display_colors, originals_lifted
     show_finished = finished_visible()
     plans=[]
     original_groups = {}
@@ -624,7 +634,7 @@ def remove(*, shapes=None):
             groups = cmds.listConnections(shape, type='shadingEngine') or []
             if not any(cmds.attributeQuery(ORIGINAL, node=sg, exists=True) for sg in groups):
                 continue
-            state = {'format': 2, 'displayColors': cmds.getAttr(shape+'.displayColors')}
+            state = {'format': 2, 'displayColors': base_display_colors(shape)}
         restored=[]
         if state.get('format', 1) >= 2:
             # Maya carries SG membership through extrusion, deletion and subdivision.
@@ -665,7 +675,7 @@ def remove(*, shapes=None):
         plans.append((shape,state,restored))
     if not plans:
         raise ValueError('No ShellShifter checker found on selected meshes. The visible checker may belong to another material or the UV Editor preview.')
-    with uv._undo('ShellShifter Remove Checker'):
+    with uv._undo('ShellShifter Remove Checker'), originals_lifted([shape for shape, _, _ in plans]):
         group_cache = {}
         cleanup = {frozenset(_helpers(shape, group_cache)) for shape, _, _ in plans}
         memberships = defaultdict(list)

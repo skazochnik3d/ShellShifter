@@ -1,9 +1,9 @@
-ShellShifter 1.4.269 — установка для Maya 2025
+ShellShifter 1.4.270 — установка для Maya 2025–2027
 ================================================
 
 Требования
 ----------
-Проверенная среда: Windows, Autodesk Maya 2025.
+Проверенная среда: Windows, Autodesk Maya 2025–2027.
 Python, Qt и NumPy используются из комплекта Maya: отдельно устанавливать их
 не нужно. Для GPU-паковки требуется видеокарта с OpenCL 1.2 и поддержкой
 двойной точности (FP64), а также драйвер с OpenCL. CUDA Toolkit, PyOpenCL
@@ -12,7 +12,7 @@ Python, Qt и NumPy используются из комплекта Maya: от�
 Установка
 ---------
 1. Полностью распакуйте ZIP во временную папку.
-2. В Maya 2025 выберите вкладку Shelf для кнопки.
+2. В Maya 2025–2027 выберите вкладку Shelf для кнопки.
 3. Перетащите install_shellshifter.py в 3D-вьюпорт.
 4. Maya скопирует плагин в папку scripts своей версии и сохранит кнопку Shelf.
    Если ShellShifter уже был загружен, сохраните сцену и перезапустите Maya.
@@ -24,7 +24,7 @@ Python, Qt и NumPy используются из комплекта Maya: от�
 и выполните следующий код, указав путь к своей распакованной папке:
 
     import runpy
-    folder = r'C:\path\to\ShellShifter_1.4.269'
+    folder = r'C:\path\to\ShellShifter_1.4.270'
     runpy.run_path(folder + '/install_shellshifter.py')['onMayaDroppedPythonFile']()
 
 Это тот же установщик: он создаёт кнопку Shelf и открывает панель.

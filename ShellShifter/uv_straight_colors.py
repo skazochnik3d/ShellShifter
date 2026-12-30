@@ -5,12 +5,34 @@ DISTORTION_NEUTRAL = (.5, .5, .5, 1.)
 FINISHED_DISPLAY_NODE = ':shellShifterUnwrapDisplay'
 FINISHED_DISPLAY_ATTR = 'finishedVisible'
 FINISHED_DISPLAY_PLUG = FINISHED_DISPLAY_NODE + '.' + FINISHED_DISPLAY_ATTR
+ORIGINALS_DISPLAY_ATTR = 'originalsVisible'
+ORIGINALS_DISPLAY_PLUG = FINISHED_DISPLAY_NODE + '.' + ORIGINALS_DISPLAY_ATTR
+CHECKER_DISPLAY_ATTR = 'checkerVisible'
+CHECKER_DISPLAY_PLUG = FINISHED_DISPLAY_NODE + '.' + CHECKER_DISPLAY_ATTR
 
 
 def finished_visible():
     """Older scenes display their saved completion marks by default."""
     import maya.cmds as cmds
     return not cmds.objExists(FINISHED_DISPLAY_PLUG) or bool(cmds.getAttr(FINISHED_DISPLAY_PLUG))
+
+
+def originals_visible():
+    import maya.cmds as cmds
+    return not cmds.objExists(ORIGINALS_DISPLAY_PLUG) or bool(cmds.getAttr(ORIGINALS_DISPLAY_PLUG))
+
+
+def set_display_flag(attr, value):
+    """Store a display switch in the scene, so that Undo returns it together with the colors."""
+    import maya.cmds as cmds
+    node, attrs = FINISHED_DISPLAY_NODE, (FINISHED_DISPLAY_ATTR, ORIGINALS_DISPLAY_ATTR, CHECKER_DISPLAY_ATTR)
+    if not cmds.objExists(node):
+        cmds.createNode('network', name=node, skipSelect=True)
+    elif not any(cmds.attributeQuery(name, node=node, exists=True) for name in attrs):
+        raise ValueError('The ShellShifter display settings name is already in use.')
+    if not cmds.attributeQuery(attr, node=node, exists=True):
+        cmds.addAttr(node, longName=attr, attributeType='bool', defaultValue=True, hidden=True)
+    cmds.setAttr(node + '.' + attr, value)
 
 
 def completion_tint(rgba):

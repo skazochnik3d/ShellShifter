@@ -22,6 +22,7 @@
   "uv_straight_draw_plugin.py",
   "uv_straight_draw_state.py",
   "uv_straight_error_checks.py",
+  "uv_straight_export.py",
   "uv_straight_group_visibility.py",
   "uv_straight_groups.py",
   "uv_straight_groups_ui.py",
@@ -108,6 +109,8 @@
   "uv_straight_transfer_snapshot.py",
   "uv_straight_transfer_udim.py",
   "uv_straight_transfer_ui.py",
+  "uv_straight_tutorial.py",
+  "uv_straight_tutorial_clips.py",
   "uv_straight_unfold_bridge.py",
   "uv_straight_uninstall.py",
   "uv_straight_unwrap.py",
@@ -120,5 +123,8 @@
   "uv_straight_uv_set_tags.py",
   "uv_straight_uv_set_ui.py",
   "uv_straight_uv_sets.py",
+  "uv_straight_uvspeed.py",
+  "uv_straight_uvspeed_clip.py",
+  "uv_straight_uvspeed_plugin.py",
   "uv_straight_wheel.py"
 ]

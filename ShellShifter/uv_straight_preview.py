@@ -1482,9 +1482,12 @@ class DisplayControls(QtCore.QObject):
         self.sync(native.display_state())
 
     def refresh_finished(self, *unused):
-        from uv_straight_colors import finished_visible
+        from uv_straight_colors import finished_visible, originals_visible
         with QtCore.QSignalBlocker(self.finished):
             self.finished.setChecked(finished_visible())
+        self.parent().overlap_show_original_color.setChecked(originals_visible())
+        from uv_straight_checker import visible
+        self.parent().checker_toggle.setChecked(visible())
 
     @QtCore.Slot(dict)
     def sync(self, state):
@@ -1515,6 +1518,8 @@ class DisplayControls(QtCore.QObject):
 
 class ToolWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     def stop(self, *unused):
+        if hasattr(self, 'tutorial'):
+            self.tutorial.stop()
         if hasattr(self, 'updates'):
             self.updates.stop()
         if hasattr(self, 'texel_display'):
@@ -1625,7 +1630,11 @@ class PopupTitleBar(QtWidgets.QWidget):
         row.setContentsMargins(8, 0, 0, 0)
         row.setSpacing(2)
         row.addWidget(header_logo(self), 1)
-        row.addWidget(LanguageSelector(self))
+        from uv_straight_tutorial import LessonsButton
+        selector = LanguageSelector(self)  # Stays first in the tab order, so it takes the initial focus.
+        row.addWidget(LessonsButton(self))
+        row.addSpacing(4)
+        row.addWidget(selector)
         window.popup_close = QtWidgets.QToolButton(self)
         window.popup_close.setObjectName('popupWindowClose')
         window.popup_close.setText('×')
@@ -1873,6 +1882,8 @@ class PopupWindow(QtWidgets.QDialog):
         painter.end()
 
     def stop(self, *unused):
+        if hasattr(self, 'tutorial'):
+            self.tutorial.stop()
         if hasattr(self, 'updates'):
             self.updates.stop()
         if hasattr(self, 'texel_display'):
@@ -1965,7 +1976,13 @@ def show_window(popup=False):
         from maya.api.OpenMaya import MSceneMessage
         _exit_callback = MSceneMessage.addCallback(MSceneMessage.kMayaExiting, _shutdown_shellshifter)
     with _no_undo():
-        return _build_window(popup)
+        window = _build_window(popup)
+    import uv_straight_move_overlaps as overlaps
+    try:
+        overlaps.color_old_originals()
+    except (RuntimeError, ValueError) as error:
+        cmds.warning('ShellShifter: ' + str(error))
+    return window
 
 
 def _build_window(popup):
@@ -2084,7 +2101,10 @@ def _build_window(popup):
         header = QtWidgets.QHBoxLayout()
         header.setContentsMargins(8, 0, 8, 3)
         header.addWidget(header_logo(window), 1)
-        header.addWidget(LanguageSelector(window))
+        from uv_straight_tutorial import LessonsButton
+        selector = LanguageSelector(window)
+        header.addWidget(LessonsButton(window, height=21))
+        header.addWidget(selector)
         root.addLayout(header)
     scroll = QtWidgets.QScrollArea()
     # Keep a Python-owned viewport wrapper across Maya's Qt5 dock reparenting.
@@ -2684,6 +2704,7 @@ def _build_window(popup):
     texel_layout.addWidget(texel_toggle)
     checker_toggle = DisplaySwitch('Checker')
     checker_toggle.setObjectName('displayCheckerToggle')
+    window.checker_toggle = checker_toggle
     checker_toggle.setToolTip('Show checker textures. Switching on also applies the checker to the selected meshes.')
     checker_layout.addWidget(checker_toggle)
 
@@ -2986,10 +3007,11 @@ def _build_window(popup):
 
     texel_toggle.clicked[bool].connect(show_texel)
     def show_checker(checked):
-        checker.set_visible(checked)
-        # Switching on checkers the selected meshes right away, like Apply Checker.
-        if checked and cmds.ls(selection=True, objectsOnly=True, dag=True, type='mesh', noIntermediate=True):
-            checker.apply(tiles.value(), checker_style.currentData())
+        with uv._undo('ShellShifter Checker Visibility'):  # One click is one step.
+            checker.set_visible(checked)
+            # Switching on checkers the selected meshes right away, like Apply Checker.
+            if checked and cmds.ls(selection=True, objectsOnly=True, dag=True, type='mesh', noIntermediate=True):
+                checker.apply(tiles.value(), checker_style.currentData())
 
     checker_toggle.clicked[bool].connect(lambda checked: uv._run(partial(show_checker, checked)))
     checker_layout.addWidget(checker_body)
@@ -3355,9 +3377,6 @@ def _build_window(popup):
     window.overlap_show_original_color = show_original_color
     window.overlap_refresh = update_original_status
     update_original_status()
-    # Constructing another palette must not replace a running display layer.
-    if not native.status().get('enabled'):
-        overlaps.refresh_original_colors()
     output = ResultLabel()
     output.setObjectName('overlapResult')
     output.setWordWrap(True)
@@ -3584,6 +3603,19 @@ def _build_window(popup):
     keymaps_section = window.sections['settings']
     keymaps_section.setStyleSheet(DISPLAY_STYLE + DISPLAY_MENU_STYLE)
     keymaps.build_ui(keymaps_section.content, window)
+    from uv_straight_tutorial import Tutorial
+    packing, texel_panel = window.packing_controls, window.uv_group_panels['texel']
+    window.tutorial = Tutorial(window, {
+        'unwrap': [unwrap_button], 'straighten': [quads_button], 'stack': [window.stack_shells.button], 'transfer': [window.match_uvs.button],
+        'manual': [pins_group.findChild(QtWidgets.QLabel, 'unwrapCardTitle'), unpin_button, manual_button],
+        'pins': [auto_heading, window.pin_axis_buttons['H'], window.pin_axis_buttons['V']],
+        'done': [done_group.findChild(QtWidgets.QLabel, 'unwrapCardTitle'), mark_done_button, clear_done_button],
+        'tile': [packing['tile_button']], 'other': [packing['other_button']],
+        'square': [packing['square_button'], packing['rectangle_button']],
+        'texel': [window.uv_group_buttons['texel']], 'shell': [window.uv_group_buttons['pack']],
+        'tiles': [texel_panel.group_tiles], 'keep': [texel_panel.keep_texel], 'textures': [transfer_checkbox],
+        'butterfly': [seam_button], 'cleanup': [window.uv_sets.button], 'overlaps': [analyse_button],
+        'originals': [original_status, set_original_button, clear_half]})
     ui_language.apply(window)
     window.palette_height = PaletteHeight(window, scroll, viewport, contents, category_row, rail)
     window.adjust_popup_size = window.palette_height.request
